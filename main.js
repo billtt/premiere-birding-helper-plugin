@@ -1,0 +1,1595 @@
+const { entrypoints } = require("uxp");
+const ppro = require("premierepro");
+
+let initialized = false;
+let logEl = null;
+let locations = []; // [{ time: Date | null, name: string }]
+
+function log(msg) {
+  if (!logEl) logEl = document.getElementById("log");
+  if (!logEl) return;
+  logEl.textContent += `${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function clearLog() {
+  if (!logEl) logEl = document.getElementById("log");
+  if (logEl) logEl.textContent = "";
+}
+
+function getConfig() {
+  return {
+    photoDurationSec: Number(document.getElementById("photoDuration").value || 3),
+    transitionDurationSec: Number(document.getElementById("transitionDuration").value || 0.2),
+    textTrackIndex1Based: 2,
+    audioTrackIndex1Based: 2,
+    mogrtRelPath: "../template/birdinfo.mogrt",
+    shutterRelPath: "../template/shutter.wav",
+  };
+}
+
+function formatDateTimeShort(d) {
+  if (!d) return "";
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const dy = String(d.getDate()).padStart(2, "0");
+  const h = String(d.getHours()).padStart(2, "0");
+  const m = String(d.getMinutes()).padStart(2, "0");
+  return `${y}-${mo}-${dy} ${h}:${m}`;
+}
+
+function parseLocationTimeInput(str) {
+  const s = (str || "").trim();
+  if (!s) return { ok: false, error: "empty" };
+  let m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const h = +m[1], mm = +m[2];
+    if (h > 23 || mm > 59) return { ok: false, error: "时间超出范围" };
+    const d = new Date();
+    d.setHours(h, mm, 0, 0);
+    return { ok: true, time: d, isTimeOnly: true };
+  }
+  m = s.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})\s+(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], 0);
+    if (isNaN(d.getTime())) return { ok: false, error: "日期无效" };
+    return { ok: true, time: d, isTimeOnly: false };
+  }
+  m = s.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})$/);
+  if (m) {
+    const d = new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0);
+    if (isNaN(d.getTime())) return { ok: false, error: "日期无效" };
+    return { ok: true, time: d, isTimeOnly: false };
+  }
+  return { ok: false, error: `格式不识别（支持 "HH:MM" 或 "YYYY/M/D HH:MM"）` };
+}
+
+function displayLocationTime(entry) {
+  if (entry.time === null) return "(起始)";
+  if (entry.isTimeOnly) {
+    const h = String(entry.time.getHours()).padStart(2, "0");
+    const m = String(entry.time.getMinutes()).padStart(2, "0");
+    return `${h}:${m}`;
+  }
+  return formatDateTimeShort(entry.time);
+}
+
+function sortLocations() {
+  // For display: initial (null) first, then by representative time.
+  // Time-only entries use today's date for sorting; full datetime uses its own.
+  const today = new Date();
+  const keyOf = (loc) => {
+    if (loc.time === null) return -Infinity;
+    if (loc.isTimeOnly) {
+      return new Date(today.getFullYear(), today.getMonth(), today.getDate(),
+                      loc.time.getHours(), loc.time.getMinutes()).getTime();
+    }
+    return loc.time.getTime();
+  };
+  locations.sort((a, b) => keyOf(a) - keyOf(b));
+}
+
+function effectiveMomentFor(loc, photoTime) {
+  if (loc.time === null) return null;
+  if (loc.isTimeOnly) {
+    const eff = new Date(photoTime);
+    eff.setHours(loc.time.getHours(), loc.time.getMinutes(), 0, 0);
+    return eff;
+  }
+  return loc.time;
+}
+
+function getLocationForTime(photoTime) {
+  if (locations.length === 0) return "";
+  if (!photoTime) return locations[0].name;
+  const normalized = locations.map(loc => ({
+    loc,
+    eff: effectiveMomentFor(loc, photoTime),
+  }));
+  normalized.sort((a, b) => {
+    if (a.eff === null && b.eff === null) return 0;
+    if (a.eff === null) return -1;
+    if (b.eff === null) return 1;
+    return a.eff - b.eff;
+  });
+  let chosen = null;
+  for (const item of normalized) {
+    if (item.eff === null) { chosen = item.loc; continue; }
+    if (photoTime >= item.eff) chosen = item.loc;
+    else break;
+  }
+  return (chosen || normalized[0].loc).name;
+}
+
+function resolveRelativeToProject(projectPath, relativePath) {
+  const sep = projectPath.includes("\\") && !projectPath.includes("/") ? "\\" : "/";
+  const parts = projectPath.split(sep);
+  parts.pop();
+  const relParts = relativePath.replace(/\\/g, "/").split("/");
+  for (const p of relParts) {
+    if (p === "" || p === ".") continue;
+    if (p === "..") parts.pop();
+    else parts.push(p);
+  }
+  return parts.join(sep);
+}
+
+async function getProjectPathOrThrow(project) {
+  const p = project.path;
+  if (!p) throw new Error("当前项目未保存，无法推导相对路径。请先保存 .prproj。");
+  return p;
+}
+
+function makeTickFromSeconds(sec) {
+  if (typeof ppro.TickTime?.createWithSeconds === "function") {
+    return ppro.TickTime.createWithSeconds(sec);
+  }
+  if (typeof ppro.TickTime === "function") {
+    const tick = new ppro.TickTime();
+    if (typeof tick.setSeconds === "function") {
+      tick.setSeconds(sec);
+      return tick;
+    }
+  }
+  throw new Error("当前 SDK 中未找到可用的 TickTime 秒数构造方法。请按本机 SDK 微调 makeTickFromSeconds().");
+}
+
+async function tickToSeconds(tick) {
+  if (typeof tick.seconds === "number") return tick.seconds;
+  if (typeof tick.getSeconds === "function") return await tick.getSeconds();
+  throw new Error("无法把 TickTime 转成秒；请按本机 SDK 调整 tickToSeconds()。");
+}
+
+async function getActiveSequenceOrThrow() {
+  const project = await ppro.Project.getActiveProject();
+  if (!project) throw new Error("没有活动项目。");
+  const sequence = await project.getActiveSequence();
+  if (!sequence) throw new Error("没有活动 Sequence。");
+  return { project, sequence };
+}
+
+async function getVideoTrackItems(sequence, trackIndex0) {
+  const track = await sequence.getVideoTrack(trackIndex0);
+  return track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+}
+
+async function getAudioTrackItems(sequence, trackIndex0) {
+  const track = await sequence.getAudioTrack(trackIndex0);
+  return track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+}
+
+const IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".heic"];
+
+// ====================================================================
+// ZIP / DEFLATE / UTF-16 helpers (for .mogrt placeholder replacement)
+// ====================================================================
+
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]) & 0xFF];
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function encUtf16Le(str) {
+  const out = new Uint8Array(str.length * 2);
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    out[2 * i] = c & 0xFF;
+    out[2 * i + 1] = (c >> 8) & 0xFF;
+  }
+  return out;
+}
+
+function encUtf16Be(str) {
+  const out = new Uint8Array(str.length * 2);
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    out[2 * i] = (c >> 8) & 0xFF;
+    out[2 * i + 1] = c & 0xFF;
+  }
+  return out;
+}
+
+function findBytes(hay, needle, from = 0) {
+  outer: for (let i = from; i <= hay.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (hay[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function concatUint8(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const c of chunks) { out.set(c, p); p += c.length; }
+  return out;
+}
+
+const DEFLATE_LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+const DEFLATE_LEN_EXTRA = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+const DEFLATE_DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+const DEFLATE_DIST_EXTRA = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+const DEFLATE_CLEN_ORDER = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+
+function buildHuffDecoder(codeLens) {
+  let maxBits = 0;
+  for (const l of codeLens) if (l > maxBits) maxBits = l;
+  if (maxBits === 0) return { maxBits: 0, table: new Map() };
+  const counts = new Array(maxBits + 1).fill(0);
+  for (const l of codeLens) if (l > 0) counts[l]++;
+  const firstCode = new Array(maxBits + 1).fill(0);
+  let c = 0;
+  for (let b = 1; b <= maxBits; b++) {
+    c = (c + counts[b - 1]) << 1;
+    firstCode[b] = c;
+  }
+  const next = firstCode.slice();
+  const table = new Map();
+  for (let sym = 0; sym < codeLens.length; sym++) {
+    const cl = codeLens[sym];
+    if (cl > 0) {
+      table.set((cl << 16) | next[cl], sym);
+      next[cl]++;
+    }
+  }
+  return { maxBits, table };
+}
+
+async function inflateRaw(input) {
+  let bytePos = 0;
+  let bitPos = 0;
+
+  function readBits(n) {
+    let r = 0;
+    for (let i = 0; i < n; i++) {
+      const bit = (input[bytePos] >> bitPos) & 1;
+      r |= bit << i;
+      bitPos++;
+      if (bitPos === 8) { bitPos = 0; bytePos++; }
+    }
+    return r;
+  }
+  function alignToByte() {
+    if (bitPos !== 0) { bitPos = 0; bytePos++; }
+  }
+
+  let output = new Uint8Array(Math.max(1024, input.length * 4));
+  let outPos = 0;
+  function push(b) {
+    if (outPos >= output.length) {
+      const nb = new Uint8Array(output.length * 2);
+      nb.set(output);
+      output = nb;
+    }
+    output[outPos++] = b;
+  }
+  function decode(tree) {
+    let code = 0;
+    for (let b = 1; b <= tree.maxBits; b++) {
+      code = (code << 1) | readBits(1);
+      const sym = tree.table.get((b << 16) | code);
+      if (sym !== undefined) return sym;
+    }
+    throw new Error("DEFLATE: 解码 Huffman 失败");
+  }
+
+  let last = 0;
+  while (!last) {
+    last = readBits(1);
+    const type = readBits(2);
+    if (type === 0) {
+      alignToByte();
+      const len = input[bytePos] | (input[bytePos + 1] << 8);
+      bytePos += 4;
+      for (let i = 0; i < len; i++) push(input[bytePos++]);
+    } else if (type === 1 || type === 2) {
+      let litLenTree, distTree;
+      if (type === 1) {
+        const ll = new Array(288);
+        for (let i = 0; i < 144; i++) ll[i] = 8;
+        for (let i = 144; i < 256; i++) ll[i] = 9;
+        for (let i = 256; i < 280; i++) ll[i] = 7;
+        for (let i = 280; i < 288; i++) ll[i] = 8;
+        const dl = new Array(30).fill(5);
+        litLenTree = buildHuffDecoder(ll);
+        distTree = buildHuffDecoder(dl);
+      } else {
+        const hlit = readBits(5) + 257;
+        const hdist = readBits(5) + 1;
+        const hclen = readBits(4) + 4;
+        const clenLens = new Array(19).fill(0);
+        for (let i = 0; i < hclen; i++) clenLens[DEFLATE_CLEN_ORDER[i]] = readBits(3);
+        const clenTree = buildHuffDecoder(clenLens);
+        const all = [];
+        while (all.length < hlit + hdist) {
+          const sym = decode(clenTree);
+          if (sym < 16) all.push(sym);
+          else if (sym === 16) {
+            const rep = readBits(2) + 3;
+            const prev = all[all.length - 1];
+            for (let k = 0; k < rep; k++) all.push(prev);
+          } else if (sym === 17) {
+            const rep = readBits(3) + 3;
+            for (let k = 0; k < rep; k++) all.push(0);
+          } else if (sym === 18) {
+            const rep = readBits(7) + 11;
+            for (let k = 0; k < rep; k++) all.push(0);
+          } else throw new Error(`bad clen sym ${sym}`);
+        }
+        litLenTree = buildHuffDecoder(all.slice(0, hlit));
+        distTree = buildHuffDecoder(all.slice(hlit));
+      }
+      while (true) {
+        const sym = decode(litLenTree);
+        if (sym < 256) push(sym);
+        else if (sym === 256) break;
+        else {
+          const lc = sym - 257;
+          const len = DEFLATE_LEN_BASE[lc] + readBits(DEFLATE_LEN_EXTRA[lc]);
+          const ds = decode(distTree);
+          const dist = DEFLATE_DIST_BASE[ds] + readBits(DEFLATE_DIST_EXTRA[ds]);
+          const src = outPos - dist;
+          for (let k = 0; k < len; k++) push(output[src + k]);
+        }
+      }
+    } else throw new Error(`DEFLATE: 非法块类型 ${type}`);
+  }
+  return output.slice(0, outPos);
+}
+
+// deflate: emit as STORED blocks (valid raw DEFLATE, no compression — larger but correct)
+async function deflateRaw(input) {
+  const MAX = 65535;
+  const parts = [];
+  const headerBits = [];
+  if (input.length === 0) {
+    return new Uint8Array([0x01, 0x00, 0x00, 0xFF, 0xFF]);
+  }
+  let pos = 0;
+  while (pos < input.length) {
+    const remain = input.length - pos;
+    const blockLen = Math.min(remain, MAX);
+    const isLast = (pos + blockLen) >= input.length ? 1 : 0;
+    // 3-bit header: BFINAL | BTYPE(00)
+    const header = isLast;
+    parts.push(new Uint8Array([header & 0xFF]));
+    // alignToByte: already byte-aligned since we always write blocks as whole byte header
+    // LEN, NLEN
+    const len = blockLen;
+    const nlen = (~len) & 0xFFFF;
+    parts.push(new Uint8Array([len & 0xFF, (len >> 8) & 0xFF, nlen & 0xFF, (nlen >> 8) & 0xFF]));
+    parts.push(input.subarray(pos, pos + blockLen));
+    pos += blockLen;
+  }
+  return concatUint8(parts);
+}
+
+function u16le(b, o) { return (b[o] | (b[o + 1] << 8)) >>> 0; }
+function u32le(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
+function wu16le(b, o, v) { b[o] = v & 0xFF; b[o + 1] = (v >> 8) & 0xFF; }
+function wu32le(b, o, v) { b[o] = v & 0xFF; b[o + 1] = (v >> 8) & 0xFF; b[o + 2] = (v >> 16) & 0xFF; b[o + 3] = (v >> 24) & 0xFF; }
+
+function utf8Decode(bytes) {
+  let s = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    if (b < 0x80) { s += String.fromCharCode(b); i += 1; }
+    else if (b < 0xC0) { i += 1; }
+    else if (b < 0xE0) { s += String.fromCharCode(((b & 0x1F) << 6) | (bytes[i + 1] & 0x3F)); i += 2; }
+    else if (b < 0xF0) { s += String.fromCharCode(((b & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F)); i += 3; }
+    else {
+      const cp = ((b & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) | ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
+      const shifted = cp - 0x10000;
+      s += String.fromCharCode(0xD800 | (shifted >> 10)) + String.fromCharCode(0xDC00 | (shifted & 0x3FF));
+      i += 4;
+    }
+  }
+  return s;
+}
+
+function utf8Encode(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) {
+      const c2 = str.charCodeAt(i + 1);
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+        const cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+        out.push(0xF0 | (cp >> 18));
+        out.push(0x80 | ((cp >> 12) & 0x3F));
+        out.push(0x80 | ((cp >> 6) & 0x3F));
+        out.push(0x80 | (cp & 0x3F));
+        i += 1;
+        continue;
+      }
+    }
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) { out.push(0xC0 | (c >> 6)); out.push(0x80 | (c & 0x3F)); }
+    else { out.push(0xE0 | (c >> 12)); out.push(0x80 | ((c >> 6) & 0x3F)); out.push(0x80 | (c & 0x3F)); }
+  }
+  return new Uint8Array(out);
+}
+
+function parseZip(bytes) {
+  // Locate EOCD signature 0x06054b50 scanning from the end (≤ 65557 bytes)
+  let eocd = -1;
+  const maxBack = Math.min(65557, bytes.length);
+  for (let i = bytes.length - 22; i >= bytes.length - maxBack; i--) {
+    if (u32le(bytes, i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("不是一个合法 ZIP/MOGRT（EOCD 找不到）");
+
+  const totalEntries = u16le(bytes, eocd + 10);
+  const cdOffset = u32le(bytes, eocd + 16);
+
+  const entries = [];
+  let p = cdOffset;
+  for (let i = 0; i < totalEntries; i++) {
+    if (u32le(bytes, p) !== 0x02014b50) throw new Error("CD 签名错误");
+    const compMethod = u16le(bytes, p + 10);
+    const modTime = u16le(bytes, p + 12);
+    const modDate = u16le(bytes, p + 14);
+    const crc = u32le(bytes, p + 16);
+    const compSize = u32le(bytes, p + 20);
+    const uncompSize = u32le(bytes, p + 24);
+    const fnLen = u16le(bytes, p + 28);
+    const exLen = u16le(bytes, p + 30);
+    const cmLen = u16le(bytes, p + 32);
+    const extAttr = u32le(bytes, p + 38);
+    const lhOff = u32le(bytes, p + 42);
+    const nameBytes = bytes.slice(p + 46, p + 46 + fnLen);
+    const name = utf8Decode(nameBytes);
+
+    // Data location from local file header
+    if (u32le(bytes, lhOff) !== 0x04034b50) throw new Error("LFH 签名错误");
+    const lhFnLen = u16le(bytes, lhOff + 26);
+    const lhExLen = u16le(bytes, lhOff + 28);
+    const dataStart = lhOff + 30 + lhFnLen + lhExLen;
+    const data = bytes.slice(dataStart, dataStart + compSize);
+
+    entries.push({ name, compMethod, crc, compSize, uncompSize, data, modTime, modDate, extAttr });
+    p += 46 + fnLen + exLen + cmLen;
+  }
+  return entries;
+}
+
+function buildZip(entries) {
+  const nameBytesList = entries.map(e => utf8Encode(e.name));
+  let localsSize = 0;
+  let cdSize = 0;
+  for (let i = 0; i < entries.length; i++) {
+    localsSize += 30 + nameBytesList[i].length + entries[i].compSize;
+    cdSize += 46 + nameBytesList[i].length;
+  }
+  const total = localsSize + cdSize + 22;
+  const out = new Uint8Array(total);
+  const lhOffsets = [];
+  let p = 0;
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const nb = nameBytesList[i];
+    lhOffsets.push(p);
+    wu32le(out, p, 0x04034b50);
+    wu16le(out, p + 4, 20);
+    wu16le(out, p + 6, 0);
+    wu16le(out, p + 8, e.compMethod);
+    wu16le(out, p + 10, e.modTime || 0);
+    wu16le(out, p + 12, e.modDate || 0);
+    wu32le(out, p + 14, e.crc);
+    wu32le(out, p + 18, e.compSize);
+    wu32le(out, p + 22, e.uncompSize);
+    wu16le(out, p + 26, nb.length);
+    wu16le(out, p + 28, 0);
+    out.set(nb, p + 30);
+    out.set(e.data, p + 30 + nb.length);
+    p += 30 + nb.length + e.compSize;
+  }
+
+  const cdOffset = p;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const nb = nameBytesList[i];
+    wu32le(out, p, 0x02014b50);
+    wu16le(out, p + 4, 20);
+    wu16le(out, p + 6, 20);
+    wu16le(out, p + 8, 0);
+    wu16le(out, p + 10, e.compMethod);
+    wu16le(out, p + 12, e.modTime || 0);
+    wu16le(out, p + 14, e.modDate || 0);
+    wu32le(out, p + 16, e.crc);
+    wu32le(out, p + 20, e.compSize);
+    wu32le(out, p + 24, e.uncompSize);
+    wu16le(out, p + 28, nb.length);
+    wu16le(out, p + 30, 0);
+    wu16le(out, p + 32, 0);
+    wu16le(out, p + 34, 0);
+    wu16le(out, p + 36, 0);
+    wu32le(out, p + 38, e.extAttr || 0);
+    wu32le(out, p + 42, lhOffsets[i]);
+    out.set(nb, p + 46);
+    p += 46 + nb.length;
+  }
+
+  wu32le(out, p, 0x06054b50);
+  wu16le(out, p + 4, 0);
+  wu16le(out, p + 6, 0);
+  wu16le(out, p + 8, entries.length);
+  wu16le(out, p + 10, entries.length);
+  wu32le(out, p + 12, cdSize);
+  wu32le(out, p + 16, cdOffset);
+  wu16le(out, p + 20, 0);
+
+  return out;
+}
+
+async function getEntryUncompressed(entry) {
+  if (entry.compMethod === 0) return entry.data;
+  if (entry.compMethod === 8) return await inflateRaw(entry.data);
+  throw new Error(`不支持的压缩方式: ${entry.compMethod}`);
+}
+
+async function setEntryUncompressed(entry, newData) {
+  entry.uncompSize = newData.length;
+  entry.crc = crc32(newData);
+  if (entry.compMethod === 0) {
+    entry.data = newData;
+  } else {
+    entry.data = await deflateRaw(newData);
+  }
+  entry.compSize = entry.data.length;
+}
+
+async function readFileBytes(absPath) {
+  const { storage } = require("uxp");
+  const entry = await storage.localFileSystem.getEntryWithUrl(`file:${absPath}`);
+  const buf = await entry.read({ format: storage.formats.binary });
+  return new Uint8Array(buf instanceof ArrayBuffer ? buf : (buf.buffer || buf));
+}
+
+async function writeBytesToFolder(folder, name, bytes) {
+  const { storage } = require("uxp");
+  const file = await folder.createFile(name, { overwrite: true });
+  await file.write(bytes.buffer, { format: storage.formats.binary });
+  return file;
+}
+
+async function diagnoseMogrt(srcPath, placeholders) {
+  log(`  === MOGRT 诊断扫描 ===`);
+  const srcBytes = await readFileBytes(srcPath);
+  log(`  MOGRT 总字节数: ${srcBytes.length}`);
+  const entries = parseZip(srcBytes);
+  log(`  ZIP 条目数: ${entries.length}`);
+  for (const e of entries) {
+    const methodName = e.compMethod === 0 ? "STORE" : e.compMethod === 8 ? "DEFLATE" : `#${e.compMethod}`;
+    log(`  条目: ${e.name}  (${methodName}, 压缩=${e.compSize}, 原始=${e.uncompSize})`);
+  }
+  for (const entry of entries) {
+    let data;
+    try { data = await getEntryUncompressed(entry); } catch (e) {
+      log(`    跳过 ${entry.name}: 解压失败 ${e?.message || e}`);
+      continue;
+    }
+    for (const ph of placeholders) {
+      const encodings = [
+        { label: "UTF-16 LE", bytes: encUtf16Le(ph) },
+        { label: "UTF-16 BE", bytes: encUtf16Be(ph) },
+        { label: "UTF-8", bytes: utf8Encode(ph) },
+      ];
+      for (const enc of encodings) {
+        const idx = findBytes(data, enc.bytes);
+        if (idx >= 0) {
+          log(`    ✓ "${ph.slice(0, 12)}…" 在 ${entry.name} offset=${idx} 编码=${enc.label}`);
+        }
+      }
+      // Also try short prefix (first 5 chars) in UTF-16 LE
+      const shortNeedle = encUtf16Le(ph.slice(0, 5));
+      let found = 0;
+      let pos = 0;
+      while (found < 5) {
+        const idx = findBytes(data, shortNeedle, pos);
+        if (idx < 0) break;
+        // dump 40 bytes around the match in both hex and ascii
+        const start = Math.max(0, idx - 4);
+        const end = Math.min(data.length, idx + 80);
+        const slice = data.slice(start, end);
+        let hex = "";
+        let ascii = "";
+        for (const b of slice) {
+          hex += b.toString(16).padStart(2, "0") + " ";
+          ascii += (b >= 0x20 && b < 0x7F) ? String.fromCharCode(b) : ".";
+        }
+        log(`    短前缀 "${ph.slice(0, 5)}" (UTF-16 LE) 在 ${entry.name} offset=${idx}`);
+        log(`      hex:   ${hex.slice(0, 120)}`);
+        log(`      ascii: ${ascii.slice(0, 60)}`);
+        pos = idx + 1;
+        found += 1;
+      }
+    }
+  }
+  log(`  === 诊断结束 ===`);
+}
+
+async function modifyMogrtPlaceholders(srcPath, outFolder, outName, replacements) {
+  const srcBytes = await readFileBytes(srcPath);
+  const entries = parseZip(srcBytes);
+
+  const results = replacements.map(r => ({
+    placeholder: r.placeholder,
+    value: r.value,
+    ok: false,
+    where: null,
+  }));
+
+  for (const entry of entries) {
+    if (!/\.json$/i.test(entry.name)) continue;
+    let data;
+    try { data = await getEntryUncompressed(entry); } catch (_) { continue; }
+    let text = utf8Decode(data);
+    let modified = false;
+
+    for (let i = 0; i < replacements.length; i++) {
+      if (results[i].ok) continue;
+      const r = replacements[i];
+      if (text.indexOf(r.placeholder) < 0) continue;
+      text = text.split(r.placeholder).join(r.value || "");
+      results[i].ok = true;
+      results[i].where = entry.name;
+      modified = true;
+    }
+
+    if (modified) {
+      await setEntryUncompressed(entry, utf8Encode(text));
+    }
+  }
+
+  const newBytes = buildZip(entries);
+  const outFile = await writeBytesToFolder(outFolder, outName, newBytes);
+  return { results, outFile };
+}
+
+
+async function getMediaPath(trackItem) {
+  const raw = await trackItem.getProjectItem();
+  if (!raw) return null;
+  const candidates = [raw];
+  try {
+    if (ppro.ClipProjectItem && typeof ppro.ClipProjectItem.cast === "function") {
+      const cast = ppro.ClipProjectItem.cast(raw);
+      if (cast && cast !== raw) candidates.unshift(cast);
+    }
+  } catch (_) {}
+  for (const pi of candidates) {
+    try {
+      if (typeof pi.getMediaFilePath === "function") {
+        const p = await pi.getMediaFilePath();
+        if (p) return String(p);
+      }
+    } catch (_) {}
+  }
+  try {
+    if (ppro.Metadata && typeof ppro.Metadata.getProjectMetadata === "function") {
+      const xmp = await ppro.Metadata.getProjectMetadata(raw);
+      if (xmp) {
+        const s = String(xmp);
+        const m = s.match(/Column\.Intrinsic\.(?:FilePath|MediaPath)[^>]*>([^<]+)</i)
+          || s.match(/<[a-z]+:FilePath>([^<]+)</i)
+          || s.match(/file:\/\/(\/[^\s"<>]+)/);
+        if (m) return m[1];
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+function extractBirdNameFromFilename(filename) {
+  const base = filename.replace(/\.[^.]+$/, "");
+  const m = base.match(/^(.+?)[A-Za-z]+\d+$/);
+  return m ? m[1] : base;
+}
+
+function formatDate(d) {
+  if (!d) return "";
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const dy = String(d.getDate()).padStart(2, "0");
+  return `${y}/${mo}/${dy}`;
+}
+
+async function getFileCreationDate(path) {
+  const { storage } = require("uxp");
+  try {
+    const entry = await storage.localFileSystem.getEntryWithUrl(`file:${path}`);
+    const meta = await entry.getMetadata();
+    return meta?.dateCreated || meta?.dateModified || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readExifDateTimeOriginal(path) {
+  const { storage } = require("uxp");
+  let bytes;
+  try {
+    const entry = await storage.localFileSystem.getEntryWithUrl(`file:${path}`);
+    const buf = await entry.read({ format: storage.formats.binary });
+    bytes = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf?.buffer || buf);
+  } catch (_) {
+    return null;
+  }
+  if (bytes.length < 4 || bytes[0] !== 0xFF || bytes[1] !== 0xD8) return null;
+  let i = 2;
+  while (i < bytes.length - 4) {
+    if (bytes[i] !== 0xFF) return null;
+    const marker = bytes[i + 1];
+    if (marker === 0xD8 || marker === 0xD9 || marker === 0xDA) return null;
+    const segSize = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (marker === 0xE1) {
+      const segStart = i + 4;
+      if (segSize >= 8 &&
+          bytes[segStart] === 0x45 && bytes[segStart + 1] === 0x78 &&
+          bytes[segStart + 2] === 0x69 && bytes[segStart + 3] === 0x66 &&
+          bytes[segStart + 4] === 0x00 && bytes[segStart + 5] === 0x00) {
+        return parseTiffDateTimeOriginal(bytes, segStart + 6);
+      }
+    }
+    i += 2 + segSize;
+  }
+  return null;
+}
+
+function parseTiffDateTimeOriginal(bytes, base) {
+  if (base + 8 > bytes.length) return null;
+  const bo = (bytes[base] << 8) | bytes[base + 1];
+  const le = bo === 0x4949;
+  if (!le && bo !== 0x4D4D) return null;
+  const u16 = (o) => le ? (bytes[o] | (bytes[o + 1] << 8)) : ((bytes[o] << 8) | bytes[o + 1]);
+  const u32 = (o) => (le
+    ? (bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16) | (bytes[o + 3] << 24))
+    : ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3])) >>> 0;
+  if (u16(base + 2) !== 42) return null;
+  const ifd0 = base + u32(base + 4);
+  const findTag = (ifdBase, tag) => {
+    if (ifdBase + 2 > bytes.length) return null;
+    const n = u16(ifdBase);
+    for (let k = 0; k < n; k++) {
+      const eo = ifdBase + 2 + k * 12;
+      if (eo + 12 > bytes.length) return null;
+      if (u16(eo) === tag) return eo;
+    }
+    return null;
+  };
+  const exifPtr = findTag(ifd0, 0x8769);
+  if (!exifPtr) return null;
+  const exifIfd = base + u32(exifPtr + 8);
+  const dto = findTag(exifIfd, 0x9003);
+  if (!dto) return null;
+  const type = u16(dto + 2);
+  const count = u32(dto + 4);
+  if (type !== 2) return null;
+  const dataOff = count > 4 ? base + u32(dto + 8) : dto + 8;
+  let s = "";
+  for (let k = 0; k < count - 1; k++) s += String.fromCharCode(bytes[dataOff + k]);
+  const m = s.match(/^(\d{4}):(\d{2}):(\d{2})(?: (\d{2}):(\d{2}):(\d{2}))?/);
+  if (!m) return null;
+  return new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+}
+
+async function getShootDateForGroup(group) {
+  if (group.photos.length) {
+    const path = await getMediaPath(group.photos[0].item);
+    if (path) {
+      const exif = await readExifDateTimeOriginal(path);
+      if (exif) return { when: exif, source: "EXIF(照片)" };
+      const created = await getFileCreationDate(path);
+      if (created) return { when: created, source: "文件创建时间(照片)" };
+    }
+  }
+  if (group.videos.length) {
+    const path = await getMediaPath(group.videos[0].item);
+    if (path) {
+      const created = await getFileCreationDate(path);
+      if (created) return { when: created, source: "文件创建时间(视频)" };
+    }
+  }
+  return { when: null, source: "未找到" };
+}
+
+async function getSequenceFrameSize(sequence) {
+  try {
+    if (typeof sequence.getFrameSize === "function") {
+      const r = await sequence.getFrameSize();
+      if (r && r.width && r.height) return { width: r.width, height: r.height };
+    }
+  } catch (_) {}
+  try {
+    if (typeof sequence.getSettings === "function") {
+      const s = await sequence.getSettings();
+      if (s && typeof s.getVideoFrameRect === "function") {
+        const r = await s.getVideoFrameRect();
+        if (r && r.width && r.height) return { width: r.width, height: r.height };
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function readImageDimensions(path) {
+  const { storage } = require("uxp");
+  let bytes;
+  try {
+    const entry = await storage.localFileSystem.getEntryWithUrl(`file:${path}`);
+    const buf = await entry.read({ format: storage.formats.binary });
+    bytes = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf?.buffer || buf);
+  } catch (_) { return null; }
+  if (bytes.length < 24) return null;
+
+  if (bytes[0] === 0xFF && bytes[1] === 0xD8) {
+    let i = 2;
+    while (i < bytes.length - 9) {
+      if (bytes[i] !== 0xFF) return null;
+      const marker = bytes[i + 1];
+      const isSOF = marker >= 0xC0 && marker <= 0xCF &&
+        marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC;
+      if (isSOF) {
+        const height = (bytes[i + 5] << 8) | bytes[i + 6];
+        const width = (bytes[i + 7] << 8) | bytes[i + 8];
+        return { width, height };
+      }
+      if (marker === 0xD9 || marker === 0xDA) return null;
+      const segSize = (bytes[i + 2] << 8) | bytes[i + 3];
+      i += 2 + segSize;
+    }
+    return null;
+  }
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+    const w = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+    const h = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+    return { width: w, height: h };
+  }
+  return null;
+}
+
+async function resolveMaybeAsync(v) {
+  if (v && typeof v.then === "function") return await v;
+  return v;
+}
+
+async function dumpComponentChain(trackItem) {
+  const chain = await trackItem.getComponentChain();
+  const count = await resolveMaybeAsync(chain.getComponentCount());
+  const summary = [];
+  for (let i = 0; i < count; i++) {
+    const comp = await resolveMaybeAsync(chain.getComponentAtIndex(i));
+    if (!comp) continue;
+    let matchName = "", displayName = "";
+    try { matchName = String(await resolveMaybeAsync(comp.getMatchName?.()) || ""); } catch (_) {}
+    try { displayName = String(await resolveMaybeAsync(comp.getDisplayName?.()) || ""); } catch (_) {}
+    const pCount = await resolveMaybeAsync(comp.getParamCount?.()) || 0;
+    const paramNames = [];
+    for (let j = 0; j < pCount; j++) {
+      const param = await resolveMaybeAsync(comp.getParam?.(j));
+      if (!param) continue;
+      let pdn = param.displayName;
+      if (pdn && typeof pdn.then === "function") pdn = await pdn;
+      if (!pdn && typeof param.getDisplayName === "function") {
+        try { pdn = await resolveMaybeAsync(param.getDisplayName()); } catch (_) {}
+      }
+      paramNames.push(String(pdn || "?"));
+    }
+    summary.push(`  component[${i}] match="${matchName}" display="${displayName}" params=[${paramNames.join(", ")}]`);
+  }
+  return summary;
+}
+
+async function findMotionScaleParam(trackItem) {
+  const chain = await trackItem.getComponentChain();
+  const count = await resolveMaybeAsync(chain.getComponentCount());
+  for (let i = 0; i < count; i++) {
+    const comp = await resolveMaybeAsync(chain.getComponentAtIndex(i));
+    if (!comp) continue;
+    let matchName = "", displayName = "";
+    try { matchName = String(await resolveMaybeAsync(comp.getMatchName?.()) || ""); } catch (_) {}
+    try { displayName = String(await resolveMaybeAsync(comp.getDisplayName?.()) || ""); } catch (_) {}
+    if (!/motion/i.test(matchName) && !/motion|运动/i.test(displayName)) continue;
+    const pCount = await resolveMaybeAsync(comp.getParamCount?.()) || 0;
+    for (let j = 0; j < pCount; j++) {
+      const param = await resolveMaybeAsync(comp.getParam?.(j));
+      if (!param) continue;
+      let pdn = param.displayName;
+      if (pdn && typeof pdn.then === "function") pdn = await pdn;
+      if (!pdn && typeof param.getDisplayName === "function") {
+        try { pdn = await resolveMaybeAsync(param.getDisplayName()); } catch (_) {}
+      }
+      const name = String(pdn || "").trim().toLowerCase();
+      if (name === "scale" || name === "缩放") return param;
+    }
+  }
+  return null;
+}
+
+async function setPhotoUniformScale(project, trackItem, scalePct) {
+  const param = await findMotionScaleParam(trackItem);
+  if (!param) return false;
+  await project.executeTransaction((ca) => {
+    const kf = param.createKeyframe(scalePct);
+    ca.addAction(param.createSetValueAction(kf, true));
+  }, `Set photo scale ${scalePct.toFixed(2)}`);
+  return true;
+}
+
+async function scalePhotosToFill(project, sequence, photoEntries) {
+  const frame = await getSequenceFrameSize(sequence);
+  if (!frame) {
+    log("无法获取 Sequence 尺寸，跳过照片缩放。");
+    return;
+  }
+  log(`Sequence 尺寸: ${frame.width}×${frame.height}`);
+  let done = 0;
+  let dumped = false;
+  for (const entry of photoEntries) {
+    const path = await getMediaPath(entry.item);
+    if (!path) { log(`  跳过（无法获得路径）: ${entry.displayName}`); continue; }
+    const dims = await readImageDimensions(path);
+    if (!dims) { log(`  跳过（无法读取尺寸）: ${path}`); continue; }
+    const scalePct = Math.max(frame.width / dims.width, frame.height / dims.height) * 100;
+    try {
+      const ok = await setPhotoUniformScale(project, entry.item, scalePct);
+      if (ok) {
+        log(`  ${dims.width}×${dims.height} → scale ${scalePct.toFixed(2)}%  | ${path.split(/[\\/]/).pop()}`);
+        done += 1;
+      } else {
+        log(`  未找到 Motion>Scale 参数: ${path.split(/[\\/]/).pop()}`);
+        if (!dumped) {
+          dumped = true;
+          log("  第一张的 ComponentChain 结构:");
+          const lines = await dumpComponentChain(entry.item);
+          for (const l of lines) log(l);
+        }
+      }
+    } catch (e) {
+      log(`  设置失败 (${e?.message || e}): ${path.split(/[\\/]/).pop()}`);
+    }
+  }
+  log(`已调整 ${done}/${photoEntries.length} 张照片的 scale。`);
+}
+
+async function getBirdNameForGroup(group) {
+  if (!group.videos.length) return "";
+  const path = await getMediaPath(group.videos[0].item);
+  if (!path) return "";
+  const basename = path.split(/[\\/]/).pop() || "";
+  return extractBirdNameFromFilename(basename);
+}
+
+async function getProjectItemNameCandidates(trackItem) {
+  const projectItem = await trackItem.getProjectItem();
+  const names = [];
+  try {
+    if (projectItem?.name) names.push(String(projectItem.name));
+  } catch (_) {}
+  try {
+    if (typeof projectItem?.getName === "function") {
+      const n = await projectItem.getName();
+      if (n) names.push(String(n));
+    }
+  } catch (_) {}
+  try {
+    if (typeof projectItem?.getMediaFilePath === "function") {
+      const p = await projectItem.getMediaFilePath();
+      if (p) names.push(String(p));
+    }
+  } catch (_) {}
+  return names;
+}
+
+async function isStillImageTrackItem(trackItem) {
+  const names = await getProjectItemNameCandidates(trackItem);
+  const lower = names.map(v => v.toLowerCase());
+  return lower.some(v => IMAGE_EXTS.some(ext => v.endsWith(ext)));
+}
+
+async function collectVideoTrackClips(sequence, trackIndex0) {
+  try {
+    const track = await sequence.getVideoTrack(trackIndex0);
+    const items = await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+    const out = [];
+    for (const it of items) {
+      const s = await tickToSeconds(await it.getStartTime());
+      const e = await tickToSeconds(await it.getEndTime());
+      out.push({ startSec: s, endSec: e });
+    }
+    return out;
+  } catch (_) { return []; }
+}
+
+async function collectAudioTrackClips(sequence, trackIndex0) {
+  try {
+    const track = await sequence.getAudioTrack(trackIndex0);
+    const items = await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+    const out = [];
+    for (const it of items) {
+      const s = await tickToSeconds(await it.getStartTime());
+      const e = await tickToSeconds(await it.getEndTime());
+      out.push({ startSec: s, endSec: e });
+    }
+    return out;
+  } catch (_) { return []; }
+}
+
+async function collectV1TransitionRanges(sequence) {
+  try {
+    const track = await sequence.getVideoTrack(0);
+    const TT = ppro.Constants?.TrackItemType?.TRANSITION;
+    if (!TT) return [];
+    const items = await track.getTrackItems(TT, false);
+    const out = [];
+    for (const it of items) {
+      try {
+        const s = await tickToSeconds(await it.getStartTime());
+        const e = await tickToSeconds(await it.getEndTime());
+        out.push({ startSec: s, endSec: e });
+      } catch (_) {}
+    }
+    return out;
+  } catch (_) { return []; }
+}
+
+async function collectA1Items(sequence) {
+  const items = await getAudioTrackItems(sequence, 0);
+  const out = [];
+  for (const item of items) {
+    const start = await item.getStartTime();
+    const end = await item.getEndTime();
+    out.push({
+      item,
+      startSec: await tickToSeconds(start),
+      endSec: await tickToSeconds(end),
+    });
+  }
+  return out;
+}
+
+async function collectV1OrderedItems(sequence) {
+  const items = await getVideoTrackItems(sequence, 0);
+  const enriched = [];
+  for (const item of items) {
+    const start = await item.getStartTime();
+    const end = await item.getEndTime();
+    const names = await getProjectItemNameCandidates(item);
+    const isStill = names.some(n => IMAGE_EXTS.some(ext => n.toLowerCase().endsWith(ext)));
+    enriched.push({
+      item,
+      start,
+      end,
+      startSec: await tickToSeconds(start),
+      endSec: await tickToSeconds(end),
+      isStill,
+      isVideo: !isStill,
+      displayName: names[0] || "(unnamed)",
+    });
+  }
+  enriched.sort((a, b) => a.startSec - b.startSec);
+  return enriched;
+}
+
+async function detectBirdBlocks(sequence) {
+  const ordered = await collectV1OrderedItems(sequence);
+  const groups = [];
+  let currentVideoBlock = [];
+  let currentPhotoGroup = [];
+
+  function flushGroup() {
+    if (currentPhotoGroup.length > 0) {
+      groups.push({ videos: [...currentVideoBlock], photos: [...currentPhotoGroup] });
+    }
+    currentVideoBlock = [];
+    currentPhotoGroup = [];
+  }
+
+  for (const entry of ordered) {
+    if (entry.isVideo) {
+      if (currentPhotoGroup.length > 0) flushGroup();
+      currentVideoBlock.push(entry);
+    } else if (entry.isStill) {
+      currentPhotoGroup.push(entry);
+    }
+  }
+  flushGroup();
+  return groups;
+}
+
+async function normalizePhotoDurationsAndCloseGaps(config) {
+  const { project, sequence } = await getActiveSequenceOrThrow();
+  const ordered = await collectV1OrderedItems(sequence);
+  const a1Items = await collectA1Items(sequence);
+  const stills = ordered.filter(entry => entry.isStill);
+  const videos = ordered.filter(entry => entry.isVideo);
+
+  log(`识别结果：V1 上共 ${ordered.length} 个素材（图片 ${stills.length}，视频 ${videos.length}）。`);
+  for (let i = 0; i < ordered.length; i++) {
+    const e = ordered[i];
+    log(`  [${i}] ${e.isStill ? "照片" : "视频"}  ${e.startSec.toFixed(3)}s → ${e.endSec.toFixed(3)}s  | ${e.displayName}`);
+  }
+  if (ordered.length === 0) {
+    throw new Error("V1 轨道上没有素材。");
+  }
+  if (stills.length === 0) {
+    throw new Error("没有识别到任何图片。请确认照片素材是否在 V1，且文件名保留有图片扩展名。");
+  }
+
+  let cursorSec = 0;
+  const EPS = 1e-6;
+  for (const entry of ordered) {
+    const oldStart = entry.startSec;
+    const oldDuration = entry.endSec - entry.startSec;
+    const newDuration = entry.isStill ? config.photoDurationSec : oldDuration;
+    const newStart = cursorSec;
+    const newEnd = cursorSec + newDuration;
+    const offsetSec = newStart - oldStart;
+    const needMove = Math.abs(offsetSec) > EPS;
+    const needResize = entry.isStill && Math.abs(newDuration - oldDuration) > EPS;
+
+    if (!needMove && !needResize) {
+      cursorSec = newEnd;
+      continue;
+    }
+
+    if (needMove) {
+      if (typeof entry.item.createMoveAction !== "function") {
+        throw new Error("当前 SDK 不支持 TrackItem.createMoveAction，无法把素材移到更早位置。请升级 Premiere / UXP。");
+      }
+      const linkedAudio = entry.isStill ? [] : a1Items.filter(a =>
+        Math.abs(a.startSec - oldStart) < 0.01
+      );
+      await project.executeTransaction((compoundAction) => {
+        const offsetTick = makeTickFromSeconds(offsetSec);
+        compoundAction.addAction(entry.item.createMoveAction(offsetTick));
+        for (const a of linkedAudio) {
+          compoundAction.addAction(a.item.createMoveAction(makeTickFromSeconds(offsetSec)));
+        }
+      }, `Move V1 item to ${newStart.toFixed(3)}s`);
+      for (const a of linkedAudio) {
+        a.startSec += offsetSec;
+        a.endSec += offsetSec;
+      }
+    }
+    if (needResize) {
+      await project.executeTransaction((compoundAction) => {
+        compoundAction.addAction(entry.item.createSetEndAction(makeTickFromSeconds(newEnd)));
+      }, `Resize V1 item @ ${newStart.toFixed(3)}s`);
+    }
+
+    cursorSec = newEnd;
+  }
+
+  log(`已处理 ${ordered.length} 个素材：图片统一为 ${config.photoDurationSec}s，V1 素材首尾相连。`);
+
+  log("开始：调整照片 scale 使其填满画面...");
+  await scalePhotosToFill(project, sequence, stills);
+}
+
+function buildAddTransitionOptions(durationSec) {
+  const setup = (o) => o
+    .setApplyToStart(false)
+    .setForceSingleSided(true)
+    .setDuration(makeTickFromSeconds(durationSec));
+  try {
+    return setup(ppro.AddTransitionOptions());
+  } catch (_) {
+    return setup(new ppro.AddTransitionOptions());
+  }
+}
+
+async function addDipToWhiteTransitions(config) {
+  const { project, sequence } = await getActiveSequenceOrThrow();
+  const groups = await detectBirdBlocks(sequence);
+  log(`识别到 ${groups.length} 组鸟片段。`);
+
+  const ordered = await collectV1OrderedItems(sequence);
+  const lastPhotoEnd = Math.max(0, ...ordered.filter(e => e.isStill).map(e => e.endSec));
+  const trailingVideos = ordered.filter(e => e.isVideo && e.startSec >= lastPhotoEnd);
+  if (trailingVideos.length > 0) {
+    log(`尾部有 ${trailingVideos.length} 段"没有后续照片"的视频，将不会添加转场。`);
+  }
+
+  const matchNames = await ppro.TransitionFactory.getVideoTransitionMatchNames();
+  const dipName =
+    matchNames.find(n => /dip\s*to\s*white/i.test(n)) ||
+    matchNames.find(n => /dip.*white/i.test(n));
+  if (!dipName) {
+    log(`完整转场列表: ${JSON.stringify(matchNames)}`);
+    throw new Error("未找到 Dip to White。");
+  }
+  log(`选用: ${dipName}`);
+
+  const factory = ppro.TransitionFactory;
+  const makeTransition =
+    (typeof factory.createVideoTransition === "function" && factory.createVideoTransition.bind(factory)) ||
+    (typeof factory.createVideoTransitionByMatchName === "function" && factory.createVideoTransitionByMatchName.bind(factory));
+  if (!makeTransition) throw new Error("TransitionFactory 没有 createVideoTransition 或 createVideoTransitionByMatchName。");
+
+  const existingTransitions = await collectV1TransitionRanges(sequence);
+  log(`V1 已有 ${existingTransitions.length} 个转场。`);
+
+  let planned = 0;
+  let added = 0;
+  let skipped = 0;
+  for (const group of groups) {
+    if (!group.videos.length || !group.photos.length) continue;
+    planned += 1;
+    const lastVideo = group.videos[group.videos.length - 1];
+    const hasEndTransition = existingTransitions.some(t => Math.abs(t.endSec - lastVideo.endSec) < 0.05);
+    if (hasEndTransition) {
+      skipped += 1;
+      log(`  [跳过] 视频末端 ${lastVideo.endSec.toFixed(3)}s 已有转场。`);
+      continue;
+    }
+    try {
+      const transition = await makeTransition(dipName);
+      const opts = buildAddTransitionOptions(config.transitionDurationSec);
+      await project.executeTransaction((compoundAction) => {
+        compoundAction.addAction(lastVideo.item.createAddVideoTransitionAction(transition, opts));
+      }, `Dip to White @ ${lastVideo.endSec.toFixed(3)}s`);
+      added += 1;
+      log(`  [ok] 视频末端 ${lastVideo.endSec.toFixed(3)}s 加入转场。`);
+    } catch (e) {
+      log(`  [失败] 视频末端 ${lastVideo.endSec.toFixed(3)}s: ${e?.message || e}`);
+    }
+  }
+  log(`计划 ${planned} 个，跳过 ${skipped} 个（已有），成功 ${added} 个。`);
+}
+
+async function insertBirdInfoMogrt(sequence, mogrtPath, startSec, durationSec, videoTrackIndex0) {
+  const editor = await ppro.SequenceEditor.getEditor(sequence);
+  const inserted = await editor.insertMogrtFromPath(
+    mogrtPath,
+    makeTickFromSeconds(startSec),
+    videoTrackIndex0,
+    -1
+  );
+  if (!inserted || inserted.length === 0) throw new Error("插入 MOGRT 失败。");
+  const trackItem = inserted[0];
+  const project = await ppro.Project.getActiveProject();
+  await project.executeTransaction((compoundAction) => {
+    compoundAction.addAction(trackItem.createSetEndAction(makeTickFromSeconds(startSec + durationSec)));
+  }, "Set MOGRT duration");
+  return trackItem;
+}
+
+const PLACEHOLDER_NAME = "_NAME_";
+const PLACEHOLDER_LOCATION = "_LOCATION_";
+const PLACEHOLDER_DATE = "_DATE_";
+
+async function addBirdTextLayers(config) {
+  const { project, sequence } = await getActiveSequenceOrThrow();
+  const projectPath = await getProjectPathOrThrow(project);
+  const mogrtPath = resolveRelativeToProject(projectPath, config.mogrtRelPath);
+  log(`MOGRT 模板: ${mogrtPath}`);
+  if (locations.length === 0) {
+    log(`地点: (未添加)`);
+  } else {
+    log(`地点（${locations.length} 条，按时间分段）:`);
+    for (const loc of locations) {
+      log(`  ${displayLocationTime(loc)}  ${loc.name}`);
+    }
+  }
+  const groups = await detectBirdBlocks(sequence);
+  const textTrackIndex0 = config.textTrackIndex1Based - 1;
+  const existingTextClips = await collectVideoTrackClips(sequence, textTrackIndex0);
+  log(`V${config.textTrackIndex1Based} 已有 ${existingTextClips.length} 个 clip。`);
+
+  const { storage } = require("uxp");
+  const tempFolder = await storage.localFileSystem.getTemporaryFolder();
+  log(`临时 MOGRT 输出目录: ${tempFolder.nativePath || "(UXP temp)"}`);
+
+  let created = 0;
+  let skipped = 0;
+  const tempFilesToCleanup = [];
+
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    if (!group.photos.length) continue;
+    const startSec = group.photos[0].startSec;
+    const endSec = group.photos[group.photos.length - 1].endSec;
+
+    const hasOverlap = existingTextClips.some(c => c.endSec > startSec + 0.01 && c.startSec < endSec - 0.01);
+    if (hasOverlap) {
+      skipped += 1;
+      log(`  [跳过] 组 ${i + 1}: V${config.textTrackIndex1Based} 在 ${startSec.toFixed(3)}s–${endSec.toFixed(3)}s 已有内容。`);
+      continue;
+    }
+
+    const birdName = await getBirdNameForGroup(group);
+    const { when, source } = await getShootDateForGroup(group);
+    const dateStr = when ? formatDate(when) : "";
+    const locName = getLocationForTime(when);
+    log(`  组 ${i + 1}: Name="${birdName || "(未识别)"}"  Location="${locName || "(未匹配)"}"  Date="${dateStr || "(未识别)"}"  拍摄时间="${when ? formatDateTimeShort(when) : "?"}" [${source}]`);
+
+    const replacements = [
+      { placeholder: PLACEHOLDER_NAME, value: birdName || "" },
+      { placeholder: PLACEHOLDER_LOCATION, value: locName || "" },
+      { placeholder: PLACEHOLDER_DATE, value: dateStr || "" },
+    ];
+
+    let tempMogrtPath = null;
+    try {
+      const outName = `bird-mogrt-${Date.now()}-${i}.mogrt`;
+      const { results, outFile } = await modifyMogrtPlaceholders(mogrtPath, tempFolder, outName, replacements);
+      for (const r of results) {
+        if (r.ok) log(`    替换 ${r.placeholder.slice(0, 10)}… -> "${r.value}" @ ${r.where}`);
+        else log(`    ✗ ${r.placeholder.slice(0, 10)}… 未在 MOGRT 字节中找到`);
+      }
+      tempMogrtPath = outFile.nativePath;
+      tempFilesToCleanup.push(outFile);
+    } catch (e) {
+      log(`    [失败] 生成临时 MOGRT: ${e?.message || e}`);
+      continue;
+    }
+
+    try {
+      await insertBirdInfoMogrt(sequence, tempMogrtPath, startSec, endSec - startSec, textTrackIndex0);
+      created += 1;
+    } catch (e) {
+      log(`    [失败] 插入临时 MOGRT: ${e?.message || e}`);
+    }
+  }
+
+  log(`已创建 ${created} 个文字层，跳过 ${skipped} 个（已有）。`);
+
+  let cleaned = 0;
+  for (const f of tempFilesToCleanup) {
+    try { await f.delete(); cleaned += 1; } catch (_) {}
+  }
+  if (cleaned > 0) log(`已清理 ${cleaned} 个临时 MOGRT 文件。`);
+}
+
+async function findProjectItemByBasename(root, basename) {
+  const target = basename.toLowerCase();
+  const items = await root.getItems();
+  for (const item of items) {
+    const name = (item.name || "").toLowerCase();
+    if (name === target) return item;
+  }
+  return null;
+}
+
+async function addShutterSounds(config) {
+  const { project, sequence } = await getActiveSequenceOrThrow();
+  const projectPath = await getProjectPathOrThrow(project);
+  const shutterPath = resolveRelativeToProject(projectPath, config.shutterRelPath);
+  log(`快门音路径: ${shutterPath}`);
+  const root = await project.getRootItem();
+
+  const basename = shutterPath.split(/[\\/]/).pop() || "shutter.wav";
+  let shutterItem = await findProjectItemByBasename(root, basename);
+  if (!shutterItem) {
+    await project.importFiles([shutterPath], true, root, false);
+    shutterItem = await findProjectItemByBasename(root, basename);
+  }
+  if (!shutterItem) throw new Error(`${basename} 导入后未找到。请确认 ${shutterPath} 是否存在。`);
+
+  const editor = await ppro.SequenceEditor.getEditor(sequence);
+  const ordered = await collectV1OrderedItems(sequence);
+  const audioTrackIndex0 = config.audioTrackIndex1Based - 1;
+  const existingAudio = await collectAudioTrackClips(sequence, audioTrackIndex0);
+  log(`A${config.audioTrackIndex1Based} 已有 ${existingAudio.length} 个 clip。`);
+
+  let count = 0;
+  let skipped = 0;
+  await project.executeTransaction((compoundAction) => {
+    for (const entry of ordered) {
+      if (!entry.isStill) continue;
+      const hasAtStart = existingAudio.some(c => Math.abs(c.startSec - entry.startSec) < 0.02);
+      if (hasAtStart) {
+        skipped += 1;
+        continue;
+      }
+      const action = editor.createOverwriteItemAction(
+        shutterItem,
+        makeTickFromSeconds(entry.startSec),
+        -1,
+        audioTrackIndex0
+      );
+      compoundAction.addAction(action);
+      count += 1;
+    }
+  }, "Overwrite shutter sounds");
+  log(`已写入 ${count} 个快门音，跳过 ${skipped} 个（对应位置已有音频）。`);
+}
+
+function updateTimePickerVisibility() {
+  const timeEl = document.getElementById("locTime");
+  if (!timeEl) return;
+  const show = locations.length > 0;
+  timeEl.style.display = show ? "" : "none";
+  if (!show) timeEl.value = "";
+}
+
+function renderLocationList() {
+  const list = document.getElementById("locationList");
+  if (!list) return;
+  list.textContent = "";
+  for (const entry of locations) {
+    const row = document.createElement("div");
+    row.className = "location-entry";
+    const tSpan = document.createElement("span");
+    tSpan.className = "loc-time";
+    tSpan.textContent = displayLocationTime(entry);
+    const nSpan = document.createElement("span");
+    nSpan.className = "loc-name";
+    nSpan.textContent = entry.name;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "删除";
+    del.addEventListener("click", () => {
+      const idx = locations.indexOf(entry);
+      if (idx >= 0) locations.splice(idx, 1);
+      renderLocationList();
+      updateTimePickerVisibility();
+    });
+    row.appendChild(tSpan);
+    row.appendChild(nSpan);
+    row.appendChild(del);
+    list.appendChild(row);
+  }
+}
+
+function wireUiOnce() {
+  if (initialized) return;
+  initialized = true;
+  logEl = document.getElementById("log");
+  log("面板已加载。点击按钮后，这里应该立刻出现日志。\n如果完全没有任何新日志，说明主脚本没有正确加载。\n");
+
+  updateTimePickerVisibility();
+  renderLocationList();
+
+  document.getElementById("btnAddLocation").addEventListener("click", () => {
+    const nameInput = document.getElementById("locationText");
+    const timeInput = document.getElementById("locTime");
+    const name = (nameInput.value || "").trim();
+    if (!name) { log("请先填写地点名。"); return; }
+    let time = null;
+    let isTimeOnly = false;
+    if (locations.length > 0) {
+      const parsed = parseLocationTimeInput(timeInput.value);
+      if (!parsed.ok) { log(`时间格式错误: ${parsed.error}`); return; }
+      time = parsed.time;
+      isTimeOnly = parsed.isTimeOnly;
+    }
+    locations.push({ time, name, isTimeOnly });
+    sortLocations();
+    nameInput.value = "";
+    timeInput.value = "";
+    renderLocationList();
+    updateTimePickerVisibility();
+  });
+
+  document.getElementById("btnNormalizePhotos").addEventListener("click", async () => {
+    clearLog();
+    try {
+      log("开始：调整照片长度并连起来...");
+      await normalizePhotoDurationsAndCloseGaps(getConfig());
+      log("完成。\n");
+    } catch (err) {
+      log(`失败: ${err && err.message ? err.message : String(err)}`);
+      console.error(err);
+    }
+  });
+
+  document.getElementById("btnAddTransitions").addEventListener("click", async () => {
+    clearLog();
+    try {
+      log("开始：添加 Dip to White 转场...");
+      await addDipToWhiteTransitions(getConfig());
+      log("完成。\n");
+    } catch (err) {
+      log(`失败: ${err && err.message ? err.message : String(err)}`);
+      console.error(err);
+    }
+  });
+
+  document.getElementById("btnAddText").addEventListener("click", async () => {
+    clearLog();
+    try {
+      log("开始：添加文字层...");
+      await addBirdTextLayers(getConfig());
+      log("完成。\n");
+    } catch (err) {
+      log(`失败: ${err && err.message ? err.message : String(err)}`);
+      console.error(err);
+    }
+  });
+
+  document.getElementById("btnAddShutter").addEventListener("click", async () => {
+    clearLog();
+    try {
+      log("开始：添加快门音效...");
+      await addShutterSounds(getConfig());
+      log("完成。\n");
+    } catch (err) {
+      log(`失败: ${err && err.message ? err.message : String(err)}`);
+      console.error(err);
+    }
+  });
+
+  document.getElementById("btnCopyLog").addEventListener("click", async () => {
+    const btn = document.getElementById("btnCopyLog");
+    const prev = btn.textContent;
+    const text = (logEl?.textContent) || "";
+    try {
+      const project = await ppro.Project.getActiveProject();
+      const projectPath = project?.path;
+      if (!projectPath) throw new Error("没有活动项目或项目未保存。");
+      const lastSep = Math.max(projectPath.lastIndexOf("/"), projectPath.lastIndexOf("\\"));
+      const projectDir = projectPath.substring(0, lastSep);
+      const outPath = `${projectDir}/bird-batch-tools.log`;
+      const { storage } = require("uxp");
+      const parent = await storage.localFileSystem.getEntryWithUrl(`file:${projectDir}`);
+      const file = await parent.createFile("bird-batch-tools.log", { overwrite: true });
+      await file.write(text, { format: storage.formats.utf8 });
+      btn.textContent = "已保存";
+      log(`日志已保存: ${outPath}`);
+    } catch (e) {
+      btn.textContent = "保存失败";
+      log(`保存日志失败: ${e?.message || e}`);
+    }
+    setTimeout(() => { btn.textContent = prev; }, 2000);
+  });
+}
+
+entrypoints.setup({
+  plugin: {
+    create() {
+      console.log("Bird Batch Tools plugin created");
+    }
+  },
+  panels: {
+    "bird-batch-tools-panel": {
+      create() {
+        console.log("Bird Batch Tools panel created");
+      },
+      show() {
+        wireUiOnce();
+        console.log("Bird Batch Tools panel shown");
+      }
+    }
+  }
+});

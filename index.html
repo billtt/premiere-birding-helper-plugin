@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bird Batch Tools</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script src="./main.js"></script>
+</head>
+<body>
+  <div class="app" id="app-root">
+    <h1>Bird Batch Tools</h1>
+
+    <label>
+      照片时长（秒）
+      <input id="photoDuration" type="number" min="0.1" step="0.1" value="3.0" />
+    </label>
+
+    <label>
+      转场时长（秒）
+      <input id="transitionDuration" type="number" min="0.05" step="0.05" value="0.2" />
+    </label>
+
+    <label>地点（支持多个按时间分段）</label>
+    <div class="location-input-row">
+      <input id="locTime" type="text" placeholder="13:05 或 2026/4/13 13:05" />
+      <input id="locationText" type="text" placeholder="地点名" />
+      <button id="btnAddLocation" type="button">添加</button>
+    </div>
+    <div id="locationList"></div>
+
+    <div class="buttons">
+      <button id="btnNormalizePhotos">1. 调整照片长度并连起来</button>
+      <button id="btnAddTransitions">2. 添加 Dip to White</button>
+      <button id="btnAddText">3. 添加 Text Layer</button>
+      <button id="btnAddShutter">4. 添加快门音效</button>
+    </div>
+
+    <div class="log-wrap">
+      <div class="log-toolbar">
+        <button id="btnCopyLog" type="button">保存日志到文件</button>
+      </div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+</body>
+</html>

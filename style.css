@@ -1,0 +1,123 @@
+body {
+  font-family: sans-serif;
+  margin: 0;
+  padding: 0;
+}
+
+.app {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+h1 {
+  font-size: 18px;
+  margin: 0 0 8px 0;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+input {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.location-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.location-input-row #locTime {
+  flex: 0 0 auto;
+  width: 160px;
+}
+.location-input-row #locationText {
+  flex: 1;
+  min-width: 120px;
+}
+.location-input-row button {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+}
+
+#locationList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.location-entry {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  padding: 4px 6px;
+  background: rgba(128, 128, 128, 0.08);
+  border-radius: 3px;
+}
+.location-entry .loc-time {
+  font-family: monospace;
+  min-width: 110px;
+  color: #888;
+}
+.location-entry .loc-name {
+  flex: 1;
+}
+.location-entry button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+button {
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+.log-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.log-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.log-toolbar button {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+#log {
+  white-space: pre-wrap;
+  font-size: 12px;
+  min-height: 180px;
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+  padding: 8px;
+  margin: 0;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+  cursor: text;
+}
+
+#log, #log * {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
