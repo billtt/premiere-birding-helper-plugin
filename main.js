@@ -719,8 +719,24 @@ async function getMediaPath(trackItem) {
   return null;
 }
 
+// Trailing-only photos use convention: <birdName>_<originalFilename>.<ext>
+// (Regular video-group photos and pre-existing camera filenames have no
+// underscore in the basename, by user agreement.) Returns null if no
+// underscore-prefixed bird name is present.
+function tryExtractBirdName(filename) {
+  const base = (filename || "").replace(/\.[^.]+$/, "");
+  const us = base.indexOf("_");
+  if (us <= 0) return null;
+  return base.substring(0, us);
+}
+
+// Used for video-side bird name extraction. Falls back to the legacy
+// "<name><letters><digits>" pattern (e.g. 乌鸫C0079) so existing video
+// filenames keep working. Photos rely on tryExtractBirdName instead.
 function extractBirdNameFromFilename(filename) {
-  const base = filename.replace(/\.[^.]+$/, "");
+  const direct = tryExtractBirdName(filename);
+  if (direct !== null) return direct;
+  const base = (filename || "").replace(/\.[^.]+$/, "");
   const m = base.match(/^(.+?)[A-Za-z]+\d+$/);
   return m ? m[1] : base;
 }
@@ -992,11 +1008,23 @@ async function scalePhotosToFill(project, sequence, photoEntries) {
 }
 
 async function getBirdNameForGroup(group) {
-  if (!group.videos.length) return "";
-  const path = await getMediaPath(group.videos[0].item);
-  if (!path) return "";
-  const basename = path.split(/[\\/]/).pop() || "";
-  return extractBirdNameFromFilename(basename);
+  // detectBirdBlocks already populates this; keep helper for back-compat.
+  return group && group.birdName ? group.birdName : "";
+}
+
+// Reads the clip's name as it appears on the Sequence timeline (which the
+// user can rename per-instance — distinct from the bin's projectItem.name).
+async function getTrackItemSeqName(trackItem) {
+  try {
+    if (typeof trackItem?.getName === "function") {
+      const n = await trackItem.getName();
+      if (n) return String(n);
+    }
+  } catch (_) {}
+  try {
+    if (trackItem?.name) return String(trackItem.name);
+  } catch (_) {}
+  return "";
 }
 
 async function getProjectItemNameCandidates(trackItem) {
@@ -1087,6 +1115,25 @@ async function collectA1Items(sequence) {
   return out;
 }
 
+// Best-effort bird name extraction across multiple candidate basenames
+// (typically project bin name + on-disk filename). Tries the underscore rule
+// first on each candidate, then the legacy "<name><letters><digits>" regex.
+// Returns null only if none of the candidates yield anything.
+function bestBirdNameFromCandidates(candidates) {
+  for (const c of candidates) {
+    if (!c) continue;
+    const r = tryExtractBirdName(c);
+    if (r !== null) return r;
+  }
+  for (const c of candidates) {
+    if (!c) continue;
+    const base = (c || "").replace(/\.[^.]+$/, "");
+    const m = base.match(/^(.+?)[A-Za-z]+\d+$/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 async function collectV1OrderedItems(sequence) {
   const items = await getVideoTrackItems(sequence, 0);
   const enriched = [];
@@ -1095,6 +1142,28 @@ async function collectV1OrderedItems(sequence) {
     const end = await item.getEndTime();
     const names = await getProjectItemNameCandidates(item);
     const isStill = names.some(n => IMAGE_EXTS.some(ext => n.toLowerCase().endsWith(ext)));
+    const mediaPath = await getMediaPath(item);
+    // Sequence clip name — this is what the user edits when they double-
+    // click / rename a clip in the timeline (per-instance label).
+    const seqClipRaw = await getTrackItemSeqName(item);
+    const seqBasename = (seqClipRaw || "").split(/[\\/]/).pop() || "";
+    // Bin display name (what user sees / can rename in PPro Project panel)
+    const binBasename = ((names[0] || "").split(/[\\/]/).pop() || "");
+    // Actual on-disk filename
+    const diskBasename = mediaPath ? (mediaPath.split(/[\\/]/).pop() || "") : "";
+    // Trailing-only marker: tries the <name>_<rest> rule on each candidate
+    // in order. ANY of the three forms with an underscore prefix is enough
+    // — user can rename in the sequence timeline, the project bin, or on
+    // disk. null means "this is not a trailing-only photo".
+    let underscoreBird = tryExtractBirdName(seqBasename);
+    if (underscoreBird === null) underscoreBird = tryExtractBirdName(binBasename);
+    if (underscoreBird === null && diskBasename) {
+      underscoreBird = tryExtractBirdName(diskBasename);
+    }
+    // Best-effort bird name across all three candidates, including legacy
+    // fallback (so videos named `乌鸫C0079.MP4` on disk still resolve even
+    // if the timeline / bin name is something else).
+    const birdName = bestBirdNameFromCandidates([seqBasename, binBasename, diskBasename]);
     enriched.push({
       item,
       start,
@@ -1103,36 +1172,114 @@ async function collectV1OrderedItems(sequence) {
       endSec: await tickToSeconds(end),
       isStill,
       isVideo: !isStill,
-      displayName: names[0] || "(unnamed)",
+      displayName: seqBasename || binBasename || diskBasename || "(unnamed)",
+      mediaPath: mediaPath || null,
+      seqBasename,
+      binBasename,
+      diskBasename,
+      basename: seqBasename || binBasename || diskBasename, // for log display
+      underscoreBird,
+      birdName,
     });
   }
   enriched.sort((a, b) => a.startSec - b.startSec);
   return enriched;
 }
 
+// Group V1 into:
+//   * "regular" groups — at least one video, plus its trailing photos (the
+//     existing behavior), with `videos: [...]`, `photos: [...]`.
+//   * "trailing-only" groups — `videos: []` plus `photos: [...]`. These come
+//     from photos whose basename has the <birdName>_<rest> convention.
+//
+// Boundary between regular and trailing sections = first photo on V1 whose
+// basename matches the <birdName>_... convention. Within trailing section,
+// consecutive photos with the same `tryExtractBirdName` result are one group.
+//
+// Each group also carries `birdName` (string or null). For regular groups it
+// comes from the first video's filename; for trailing-only groups from the
+// first photo's basename. `null` means extraction failed and step 3 / step 5
+// should skip with a warning.
 async function detectBirdBlocks(sequence) {
   const ordered = await collectV1OrderedItems(sequence);
+
+  // Locate first trailing-only photo: a still whose bin or disk basename
+  // already matches the <name>_<rest> convention.
+  let trailingStartIdx = ordered.length;
+  for (let i = 0; i < ordered.length; i++) {
+    if (ordered[i].isStill && ordered[i].underscoreBird !== null) {
+      trailingStartIdx = i;
+      break;
+    }
+  }
+
   const groups = [];
+
+  // ---------- Regular section [0, trailingStartIdx) ----------
   let currentVideoBlock = [];
   let currentPhotoGroup = [];
-
-  function flushGroup() {
+  function flushRegular() {
     if (currentPhotoGroup.length > 0) {
-      groups.push({ videos: [...currentVideoBlock], photos: [...currentPhotoGroup] });
+      const videoBird = currentVideoBlock.length > 0
+        ? (currentVideoBlock[0].birdName || null)
+        : null;
+      groups.push({
+        videos: [...currentVideoBlock],
+        photos: [...currentPhotoGroup],
+        birdName: videoBird,
+      });
     }
     currentVideoBlock = [];
     currentPhotoGroup = [];
   }
-
-  for (const entry of ordered) {
+  for (let i = 0; i < trailingStartIdx; i++) {
+    const entry = ordered[i];
     if (entry.isVideo) {
-      if (currentPhotoGroup.length > 0) flushGroup();
+      if (currentPhotoGroup.length > 0) flushRegular();
       currentVideoBlock.push(entry);
     } else if (entry.isStill) {
       currentPhotoGroup.push(entry);
     }
   }
-  flushGroup();
+  flushRegular();
+
+  // ---------- Trailing-only section [trailingStartIdx, end) ----------
+  // Stills only. Group by consecutive same birdName (null counts as its own
+  // run, which step 3 / step 5 will skip with a warning).
+  let trailingPhotoGroup = [];
+  let trailingBirdName = null;
+  let trailingHasItem = false;
+  function flushTrailing() {
+    if (trailingPhotoGroup.length > 0) {
+      groups.push({
+        videos: [],
+        photos: [...trailingPhotoGroup],
+        birdName: trailingBirdName,
+      });
+    }
+    trailingPhotoGroup = [];
+    trailingBirdName = null;
+    trailingHasItem = false;
+  }
+  for (let i = trailingStartIdx; i < ordered.length; i++) {
+    const entry = ordered[i];
+    if (!entry.isStill) continue; // shouldn't happen by user convention
+    const bird = entry.birdName;
+    if (!trailingHasItem) {
+      trailingPhotoGroup.push(entry);
+      trailingBirdName = bird;
+      trailingHasItem = true;
+    } else if (bird === trailingBirdName) {
+      trailingPhotoGroup.push(entry);
+    } else {
+      flushTrailing();
+      trailingPhotoGroup.push(entry);
+      trailingBirdName = bird;
+      trailingHasItem = true;
+    }
+  }
+  flushTrailing();
+
   return groups;
 }
 
@@ -1206,10 +1353,40 @@ async function normalizePhotoDurationsAndCloseGaps(config) {
   await scalePhotosToFill(project, sequence, stills);
 }
 
-function buildAddTransitionOptions(durationSec) {
+function buildAddTransitionOptions(durationSec, applyToStart = false) {
   const setup = (o) => o
-    .setApplyToStart(false)
+    .setApplyToStart(applyToStart)
     .setForceSingleSided(true)
+    .setDuration(makeTickFromSeconds(durationSec));
+  try {
+    return setup(ppro.AddTransitionOptions());
+  } catch (_) {
+    return setup(new ppro.AddTransitionOptions());
+  }
+}
+
+// For step 5: incoming "fade FROM white" on the first photo of a trailing-
+// only group. Must visually end up entirely within the first 0.2s of the
+// first photo (= aligned to start of the cut).
+//
+// Empirically in this PPro UXP version:
+//   * setForceSingleSided(true) coerces the transition to OUTGOING on the
+//     previous clip, regardless of applyToStart. Don't use here.
+//   * setAlignment(numeric) doesn't honor "start at cut" with any common
+//     enum value (1 lands at trackItem out-point in practice).
+//   * setApplyToStart(true) + no forceSingleSided + no setAlignment correctly
+//     places a two-sided transition entirely on the incoming side of the
+//     cut — visually identical to a single-sided incoming for our case.
+//
+// Caveat (currently moot): a two-sided transition can theoretically request
+// tail frames from the previous clip during render. For PHOTO → PHOTO cuts
+// (the only case step 5 currently runs on), there's no real tail material
+// and no neighbor-aware effects in play, so this is fine. If we ever extend
+// step 5 to VIDEO → PHOTO cuts where the video has Warp Stabilizer, we'll
+// need a true single-sided incoming via a different API path.
+function buildEntryFlashOptions(durationSec) {
+  const setup = (o) => o
+    .setApplyToStart(true)
     .setDuration(makeTickFromSeconds(durationSec));
   try {
     return setup(ppro.AddTransitionOptions());
@@ -1298,6 +1475,34 @@ const PLACEHOLDER_NAME = "_NAME_";
 const PLACEHOLDER_LOCATION = "_LOCATION_";
 const PLACEHOLDER_DATE = "_DATE_";
 
+function logGroupSummary(groups) {
+  const regularCount = groups.filter(g => g.videos.length > 0).length;
+  const trailingCount = groups.filter(g => g.videos.length === 0).length;
+  log(`检测到 ${groups.length} 组（常规 ${regularCount}，无视频 ${trailingCount}）：`);
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    const kind = g.videos.length === 0 ? "无视频" : "常规";
+    const refStart = g.photos.length > 0 ? g.photos[0].startSec : (g.videos[0]?.startSec || 0);
+    const refEnd = g.photos.length > 0
+      ? g.photos[g.photos.length - 1].endSec
+      : (g.videos[g.videos.length - 1]?.endSec || 0);
+    const nm = g.birdName ? `"${g.birdName}"` : "(无)";
+    log(`  [组 ${i + 1}] ${kind}  videos=${g.videos.length}  photos=${g.photos.length}  鸟名=${nm}  ${refStart.toFixed(3)}s–${refEnd.toFixed(3)}s`);
+  }
+}
+
+async function logPhotoBasenamesForDiagnosis(sequence) {
+  const ordered = await collectV1OrderedItems(sequence);
+  const stills = ordered.filter(e => e.isStill);
+  log(`未识别到无视频组——以下是 V1 上 ${stills.length} 张照片的实际名字（用于诊断）：`);
+  for (let i = 0; i < stills.length; i++) {
+    const e = stills[i];
+    const u = e.underscoreBird === null ? "null" : `"${e.underscoreBird}"`;
+    log(`  [${i}] @${e.startSec.toFixed(2)}s  seq="${e.seqBasename}"  bin="${e.binBasename}"  disk="${e.diskBasename}"  underscoreBird=${u}`);
+  }
+  log(`提示：插件检测三种名字（时间线 clip 名 / bin 名 / 硬盘文件名），其中任一以 <鸟名>_ 开头即认作无视频组。`);
+}
+
 async function addBirdTextLayers(config) {
   const { project, sequence } = await getActiveSequenceOrThrow();
   const projectPath = await getProjectPathOrThrow(project);
@@ -1312,6 +1517,11 @@ async function addBirdTextLayers(config) {
     }
   }
   const groups = await detectBirdBlocks(sequence);
+  logGroupSummary(groups);
+  const trailingCount = groups.filter(g => g.videos.length === 0).length;
+  if (trailingCount === 0) {
+    await logPhotoBasenamesForDiagnosis(sequence);
+  }
   const textTrackIndex0 = config.textTrackIndex1Based - 1;
   const existingTextClips = await collectVideoTrackClips(sequence, textTrackIndex0);
   log(`V${config.textTrackIndex1Based} 已有 ${existingTextClips.length} 个 clip。`);
@@ -1327,21 +1537,33 @@ async function addBirdTextLayers(config) {
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i];
     if (!group.photos.length) continue;
+    const isTrailingOnly = group.videos.length === 0;
+    const tag = isTrailingOnly ? "无视频组" : "组";
+
+    // For trailing-only groups, a null birdName means the first photo had no
+    // <name>_<rest> prefix — skip and warn (per spec).
+    if (isTrailingOnly && !group.birdName) {
+      const firstName = group.photos[0].basename || group.photos[0].displayName || "(unnamed)";
+      log(`  [跳过] ${tag} ${i + 1}: 首张照片 "${firstName}" 无法提取鸟名（缺少下划线前缀）。`);
+      skipped += 1;
+      continue;
+    }
+
     const startSec = group.photos[0].startSec;
     const endSec = group.photos[group.photos.length - 1].endSec;
 
     const hasOverlap = existingTextClips.some(c => c.endSec > startSec + 0.01 && c.startSec < endSec - 0.01);
     if (hasOverlap) {
       skipped += 1;
-      log(`  [跳过] 组 ${i + 1}: V${config.textTrackIndex1Based} 在 ${startSec.toFixed(3)}s–${endSec.toFixed(3)}s 已有内容。`);
+      log(`  [跳过] ${tag} ${i + 1}: V${config.textTrackIndex1Based} 在 ${startSec.toFixed(3)}s–${endSec.toFixed(3)}s 已有内容。`);
       continue;
     }
 
-    const birdName = await getBirdNameForGroup(group);
+    const birdName = group.birdName || "";
     const { when, source } = await getShootDateForGroup(group);
     const dateStr = when ? formatDate(when) : "";
     const locName = getLocationForTime(when);
-    log(`  组 ${i + 1}: Name="${birdName || "(未识别)"}"  Location="${locName || "(未匹配)"}"  Date="${dateStr || "(未识别)"}"  拍摄时间="${when ? formatDateTimeShort(when) : "?"}" [${source}]`);
+    log(`  ${tag} ${i + 1}: Name="${birdName || "(未识别)"}"  Location="${locName || "(未匹配)"}"  Date="${dateStr || "(未识别)"}"  拍摄时间="${when ? formatDateTimeShort(when) : "?"}" [${source}]`);
 
     const replacements = [
       { placeholder: PLACEHOLDER_NAME, value: birdName || "" },
@@ -1407,32 +1629,128 @@ async function addShutterSounds(config) {
   if (!shutterItem) throw new Error(`${basename} 导入后未找到。请确认 ${shutterPath} 是否存在。`);
 
   const editor = await ppro.SequenceEditor.getEditor(sequence);
-  const ordered = await collectV1OrderedItems(sequence);
+  const groups = await detectBirdBlocks(sequence);
   const audioTrackIndex0 = config.audioTrackIndex1Based - 1;
   const existingAudio = await collectAudioTrackClips(sequence, audioTrackIndex0);
   log(`A${config.audioTrackIndex1Based} 已有 ${existingAudio.length} 个 clip。`);
 
+  // Build (photo, targetSec, shifted?) plan. The FIRST photo of every regular
+  // (video-bearing) group gets its shutter shifted earlier by transition
+  // duration so it aligns with the white flash at the END of the preceding
+  // video (step 2). Trailing-only groups keep all shutters at photo start
+  // because their flash is correctly at photo start (step 5).
+  const offset = config.transitionDurationSec;
+  const tasks = [];
+  for (const group of groups) {
+    const isVideoGroup = group.videos.length > 0;
+    for (let i = 0; i < group.photos.length; i++) {
+      const photo = group.photos[i];
+      const shifted = isVideoGroup && i === 0;
+      const targetSec = shifted ? Math.max(0, photo.startSec - offset) : photo.startSec;
+      tasks.push({ photo, targetSec, shifted });
+    }
+  }
+
   let count = 0;
   let skipped = 0;
+  let shiftedAdded = 0;
   await project.executeTransaction((compoundAction) => {
-    for (const entry of ordered) {
-      if (!entry.isStill) continue;
-      const hasAtStart = existingAudio.some(c => Math.abs(c.startSec - entry.startSec) < 0.02);
-      if (hasAtStart) {
+    for (const t of tasks) {
+      // Idempotency: skip if there's already audio at the target OR (for
+      // shifted slots) at the photo's original startSec — the latter catches
+      // legacy shutters from a previous run that didn't shift.
+      const hasAtTarget = existingAudio.some(c => Math.abs(c.startSec - t.targetSec) < 0.02);
+      const hasAtOrig = t.shifted
+        ? existingAudio.some(c => Math.abs(c.startSec - t.photo.startSec) < 0.02)
+        : false;
+      if (hasAtTarget || hasAtOrig) {
         skipped += 1;
         continue;
       }
       const action = editor.createOverwriteItemAction(
         shutterItem,
-        makeTickFromSeconds(entry.startSec),
+        makeTickFromSeconds(t.targetSec),
         -1,
         audioTrackIndex0
       );
       compoundAction.addAction(action);
       count += 1;
+      if (t.shifted) shiftedAdded += 1;
     }
   }, "Overwrite shutter sounds");
-  log(`已写入 ${count} 个快门音，跳过 ${skipped} 个（对应位置已有音频）。`);
+  log(`已写入 ${count} 个快门音，其中 ${shiftedAdded} 个是常规组首张照片提前 ${offset.toFixed(2)}s 写入（对齐视频末端闪白）。跳过 ${skipped} 个（对应位置已有音频）。`);
+}
+
+// Step 5: each "trailing-only" bird group (videos: []) gets a single-sided
+// "fade FROM white" Dip to White at the start of its first photo. Idempotent:
+// if a transition already covers that photo's start (within 0.05s), skip.
+async function addBirdEntryFlashTransitions(config) {
+  const { project, sequence } = await getActiveSequenceOrThrow();
+  const groups = await detectBirdBlocks(sequence);
+  logGroupSummary(groups);
+  const trailingGroups = groups.filter(g => g.videos.length === 0 && g.photos.length > 0);
+  if (trailingGroups.length === 0) {
+    await logPhotoBasenamesForDiagnosis(sequence);
+    return;
+  }
+
+  const matchNames = await ppro.TransitionFactory.getVideoTransitionMatchNames();
+  const dipName =
+    matchNames.find(n => /dip\s*to\s*white/i.test(n)) ||
+    matchNames.find(n => /dip.*white/i.test(n));
+  if (!dipName) {
+    log(`完整转场列表: ${JSON.stringify(matchNames)}`);
+    throw new Error("未找到 Dip to White。");
+  }
+  log(`选用: ${dipName}`);
+
+  const factory = ppro.TransitionFactory;
+  const makeTransition =
+    (typeof factory.createVideoTransition === "function" && factory.createVideoTransition.bind(factory)) ||
+    (typeof factory.createVideoTransitionByMatchName === "function" && factory.createVideoTransitionByMatchName.bind(factory));
+  if (!makeTransition) throw new Error("TransitionFactory 没有 createVideoTransition 或 createVideoTransitionByMatchName。");
+
+  const existingTransitions = await collectV1TransitionRanges(sequence);
+  log(`V1 已有 ${existingTransitions.length} 个转场。`);
+
+  let planned = 0;
+  let added = 0;
+  let skipped = 0;
+  for (let i = 0; i < trailingGroups.length; i++) {
+    const group = trailingGroups[i];
+    if (!group.birdName) {
+      const firstName = group.photos[0].basename || group.photos[0].displayName || "(unnamed)";
+      log(`  [跳过] 无视频组 ${i + 1}: 首张照片 "${firstName}" 无法提取鸟名（缺少下划线前缀）。`);
+      skipped += 1;
+      continue;
+    }
+    planned += 1;
+    const firstPhoto = group.photos[0];
+    // Check either edge — catches both correctly-placed incoming transitions
+    // (t.startSec == firstPhoto.startSec) AND mis-placed outgoing-on-previous
+    // ones from earlier broken runs (t.endSec == firstPhoto.startSec).
+    const nearbyTransition = existingTransitions.some(t =>
+      Math.abs(t.startSec - firstPhoto.startSec) < 0.05 ||
+      Math.abs(t.endSec - firstPhoto.startSec) < 0.05
+    );
+    if (nearbyTransition) {
+      skipped += 1;
+      log(`  [跳过] "${group.birdName}" 起点 ${firstPhoto.startSec.toFixed(3)}s 附近已有转场（可能是旧版本错放在前一张末尾的，请手动删除后重跑）。`);
+      continue;
+    }
+    try {
+      const transition = await makeTransition(dipName);
+      const opts = buildEntryFlashOptions(config.transitionDurationSec);
+      await project.executeTransaction((compoundAction) => {
+        compoundAction.addAction(firstPhoto.item.createAddVideoTransitionAction(transition, opts));
+      }, `Dip from White @ ${firstPhoto.startSec.toFixed(3)}s`);
+      added += 1;
+      log(`  [ok] "${group.birdName}" 起点 ${firstPhoto.startSec.toFixed(3)}s 加入闪白。`);
+    } catch (e) {
+      log(`  [失败] "${group.birdName}" 起点 ${firstPhoto.startSec.toFixed(3)}s: ${e?.message || e}`);
+    }
+  }
+  log(`计划 ${planned} 个，跳过 ${skipped} 个，成功 ${added} 个。`);
 }
 
 function updateTimePickerVisibility() {
@@ -1543,6 +1861,18 @@ function wireUiOnce() {
     try {
       log("开始：添加快门音效...");
       await addShutterSounds(getConfig());
+      log("完成。\n");
+    } catch (err) {
+      log(`失败: ${err && err.message ? err.message : String(err)}`);
+      console.error(err);
+    }
+  });
+
+  document.getElementById("btnAddEntryFlash").addEventListener("click", async () => {
+    clearLog();
+    try {
+      log("开始：给无视频鸟加闪白...");
+      await addBirdEntryFlashTransitions(getConfig());
       log("完成。\n");
     } catch (err) {
       log(`失败: ${err && err.message ? err.message : String(err)}`);
