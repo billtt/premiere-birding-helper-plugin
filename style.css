@@ -28,23 +28,19 @@ input {
   font-size: 12px;
 }
 
-.location-input-row {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  flex-wrap: wrap;
+textarea#locationsText {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: monospace;
+  resize: vertical;
+  min-height: 60px;
 }
-.location-input-row #locTime {
-  flex: 0 0 auto;
-  width: 160px;
-}
-.location-input-row #locationText {
-  flex: 1;
-  min-width: 120px;
-}
-.location-input-row button {
-  flex: 0 0 auto;
-  padding: 6px 12px;
+
+button#btnAddLocations {
+  align-self: flex-start;
+  padding: 6px 16px;
 }
 
 #locationList {

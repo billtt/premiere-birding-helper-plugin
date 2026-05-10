@@ -21,12 +21,11 @@
       <input id="transitionDuration" type="number" min="0.05" step="0.05" value="0.2" />
     </label>
 
-    <label>地点（支持多个按时间分段）</label>
-    <div class="location-input-row">
-      <input id="locTime" type="text" placeholder="13:05 或 2026/4/13 13:05" />
-      <input id="locationText" type="text" placeholder="地点名" />
-      <button id="btnAddLocation" type="button">添加</button>
-    </div>
+    <label>地点（每行一个；可一次粘贴多行）</label>
+    <textarea id="locationsText" rows="4" placeholder="2026/5/10 12:05 上海中山公园
+13:30 上海炮台湾湿地公园
+昆山天福湿地（无时间 = 起始/默认地点）"></textarea>
+    <button id="btnAddLocations" type="button">添加</button>
     <div id="locationList"></div>
 
     <div class="buttons">

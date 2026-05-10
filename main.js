@@ -38,30 +38,41 @@ function formatDateTimeShort(d) {
   return `${y}-${mo}-${dy} ${h}:${m}`;
 }
 
-function parseLocationTimeInput(str) {
-  const s = (str || "").trim();
-  if (!s) return { ok: false, error: "empty" };
-  let m = s.match(/^(\d{1,2}):(\d{2})$/);
+// Parse one textarea line into a location entry. Supported forms:
+//   "2026/5/10 12:05 xxx地点"   — full datetime + name
+//   "12:05 xxx地点"              — time-only + name (date defaults to today)
+//   "2026/5/10 xxx地点"          — date only (00:00) + name
+//   "xxx地点"                    — no time, treated as initial/default
+// Returns { ok: true, time: Date|null, isTimeOnly: bool, name: string }
+// or { ok: false, error: string }.
+function parseLocationLine(line) {
+  const s = (line || "").trim();
+  if (!s) return { ok: false, error: "空行" };
+  // Full datetime + name
+  let m = s.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})\s+(\d{1,2}):(\d{2})\s+(.+)$/);
+  if (m) {
+    const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], 0);
+    if (isNaN(d.getTime())) return { ok: false, error: "日期无效" };
+    return { ok: true, time: d, isTimeOnly: false, name: m[6].trim() };
+  }
+  // Date only + name
+  m = s.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})\s+(.+)$/);
+  if (m) {
+    const d = new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0);
+    if (isNaN(d.getTime())) return { ok: false, error: "日期无效" };
+    return { ok: true, time: d, isTimeOnly: false, name: m[4].trim() };
+  }
+  // Time-only + name
+  m = s.match(/^(\d{1,2}):(\d{2})\s+(.+)$/);
   if (m) {
     const h = +m[1], mm = +m[2];
     if (h > 23 || mm > 59) return { ok: false, error: "时间超出范围" };
     const d = new Date();
     d.setHours(h, mm, 0, 0);
-    return { ok: true, time: d, isTimeOnly: true };
+    return { ok: true, time: d, isTimeOnly: true, name: m[3].trim() };
   }
-  m = s.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})\s+(\d{1,2}):(\d{2})$/);
-  if (m) {
-    const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], 0);
-    if (isNaN(d.getTime())) return { ok: false, error: "日期无效" };
-    return { ok: true, time: d, isTimeOnly: false };
-  }
-  m = s.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})$/);
-  if (m) {
-    const d = new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0);
-    if (isNaN(d.getTime())) return { ok: false, error: "日期无效" };
-    return { ok: true, time: d, isTimeOnly: false };
-  }
-  return { ok: false, error: `格式不识别（支持 "HH:MM" 或 "YYYY/M/D HH:MM"）` };
+  // No leading time → entire line is location name (initial/default)
+  return { ok: true, time: null, isTimeOnly: false, name: s };
 }
 
 function displayLocationTime(entry) {
@@ -848,6 +859,19 @@ async function getShootDateForGroup(group) {
   return { when: null, source: "未找到" };
 }
 
+// Per-photo shoot-date lookup. Used by step 3 now that MOGRTs are
+// generated per-photo (so each photo's date/location can differ).
+async function getShootDateForPhoto(photo) {
+  const path = photo.mediaPath || (await getMediaPath(photo.item));
+  if (path) {
+    const exif = await readExifDateTimeOriginal(path);
+    if (exif) return { when: exif, source: "EXIF(照片)" };
+    const created = await getFileCreationDate(path);
+    if (created) return { when: created, source: "文件创建时间(照片)" };
+  }
+  return { when: null, source: "未找到" };
+}
+
 async function getSequenceFrameSize(sequence) {
   try {
     if (typeof sequence.getFrameSize === "function") {
@@ -1186,99 +1210,93 @@ async function collectV1OrderedItems(sequence) {
   return enriched;
 }
 
-// Group V1 into:
-//   * "regular" groups — at least one video, plus its trailing photos (the
-//     existing behavior), with `videos: [...]`, `photos: [...]`.
-//   * "trailing-only" groups — `videos: []` plus `photos: [...]`. These come
-//     from photos whose basename has the <birdName>_<rest> convention.
+// Group V1 items into bird groups. Each group is:
+//   * "regular" — has at least one video, with photos that share the same
+//     bird name (or have no bird name, treated as legacy convention)
+//   * "trailing-only" — videos: [] plus photos: [...] for birds without video
 //
-// Boundary between regular and trailing sections = first photo on V1 whose
-// basename matches the <birdName>_... convention. Within trailing section,
-// consecutive photos with the same `tryExtractBirdName` result are one group.
+// Single state machine, splitting groups whenever the bird name changes:
+//   - A video starts a new group if the previous group had photos
+//   - A photo joins the current video group if its bird name matches the
+//     video's bird name (or photo has no extractable bird name = legacy)
+//   - A photo with a different bird name from the current video group
+//     starts a new (trailing-only) group
+//   - In trailing-only mode, consecutive photos with the same bird name are
+//     one group; a new bird name starts a new group
 //
-// Each group also carries `birdName` (string or null). For regular groups it
-// comes from the first video's filename; for trailing-only groups from the
-// first photo's basename. `null` means extraction failed and step 3 / step 5
-// should skip with a warning.
+// Each group carries a `birdName` (string or null).
 async function detectBirdBlocks(sequence) {
   const ordered = await collectV1OrderedItems(sequence);
 
-  // Locate first trailing-only photo: a still whose bin or disk basename
-  // already matches the <name>_<rest> convention.
-  let trailingStartIdx = ordered.length;
-  for (let i = 0; i < ordered.length; i++) {
-    if (ordered[i].isStill && ordered[i].underscoreBird !== null) {
-      trailingStartIdx = i;
-      break;
-    }
-  }
-
   const groups = [];
-
-  // ---------- Regular section [0, trailingStartIdx) ----------
   let currentVideoBlock = [];
   let currentPhotoGroup = [];
-  function flushRegular() {
+  let currentBirdName = null;
+
+  function flushGroup() {
+    // Drop video-only blocks (matches old behavior — only groups with
+    // photos make it into the result).
     if (currentPhotoGroup.length > 0) {
-      const videoBird = currentVideoBlock.length > 0
-        ? (currentVideoBlock[0].birdName || null)
-        : null;
       groups.push({
         videos: [...currentVideoBlock],
         photos: [...currentPhotoGroup],
-        birdName: videoBird,
+        birdName: currentBirdName,
       });
     }
     currentVideoBlock = [];
     currentPhotoGroup = [];
+    currentBirdName = null;
   }
-  for (let i = 0; i < trailingStartIdx; i++) {
-    const entry = ordered[i];
-    if (entry.isVideo) {
-      if (currentPhotoGroup.length > 0) flushRegular();
-      currentVideoBlock.push(entry);
-    } else if (entry.isStill) {
-      currentPhotoGroup.push(entry);
-    }
-  }
-  flushRegular();
 
-  // ---------- Trailing-only section [trailingStartIdx, end) ----------
-  // Stills only. Group by consecutive same birdName (null counts as its own
-  // run, which step 3 / step 5 will skip with a warning).
-  let trailingPhotoGroup = [];
-  let trailingBirdName = null;
-  let trailingHasItem = false;
-  function flushTrailing() {
-    if (trailingPhotoGroup.length > 0) {
-      groups.push({
-        videos: [],
-        photos: [...trailingPhotoGroup],
-        birdName: trailingBirdName,
-      });
+  for (const entry of ordered) {
+    if (entry.isVideo) {
+      // A new video — if photos are pending, flush as previous group.
+      if (currentPhotoGroup.length > 0) flushGroup();
+      currentVideoBlock.push(entry);
+      // Video's bird name uses the legacy-fallback `birdName` (so "鸟AC0079.MP4"
+      // resolves to "鸟A" via the trailing letter+digit regex). Don't overwrite
+      // if multiple videos in the same block.
+      if (currentBirdName === null) currentBirdName = entry.birdName;
+      continue;
     }
-    trailingPhotoGroup = [];
-    trailingBirdName = null;
-    trailingHasItem = false;
-  }
-  for (let i = trailingStartIdx; i < ordered.length; i++) {
-    const entry = ordered[i];
-    if (!entry.isStill) continue; // shouldn't happen by user convention
-    const bird = entry.birdName;
-    if (!trailingHasItem) {
-      trailingPhotoGroup.push(entry);
-      trailingBirdName = bird;
-      trailingHasItem = true;
-    } else if (bird === trailingBirdName) {
-      trailingPhotoGroup.push(entry);
+    if (!entry.isStill) continue;
+
+    // For photos we use the STRICT underscore-only extraction. A photo with
+    // no underscore prefix is treated as "no bird name" → legacy regular
+    // group photo. This avoids the legacy regex misfiring on camera names
+    // like "DSC04895-sig.jpg".
+    const photoBird = entry.underscoreBird;
+
+    if (currentVideoBlock.length > 0) {
+      // We are inside a regular (video-led) group.
+      // Photo joins iff its bird name matches the video's OR the photo has
+      // no underscore prefix at all (legacy: original camera name).
+      const matches = (photoBird === null) || (photoBird === currentBirdName);
+      if (matches) {
+        currentPhotoGroup.push(entry);
+      } else {
+        // Different bird name → flush current regular group, start a new
+        // (trailing-only) group with this photo.
+        flushGroup();
+        currentPhotoGroup.push(entry);
+        currentBirdName = photoBird;
+      }
+      continue;
+    }
+
+    // No active video block: we're in trailing-only territory.
+    if (currentPhotoGroup.length === 0) {
+      currentPhotoGroup.push(entry);
+      currentBirdName = photoBird;
+    } else if (photoBird === currentBirdName) {
+      currentPhotoGroup.push(entry);
     } else {
-      flushTrailing();
-      trailingPhotoGroup.push(entry);
-      trailingBirdName = bird;
-      trailingHasItem = true;
+      flushGroup();
+      currentPhotoGroup.push(entry);
+      currentBirdName = photoBird;
     }
   }
-  flushTrailing();
+  flushGroup();
 
   return groups;
 }
@@ -1454,20 +1472,48 @@ async function addDipToWhiteTransitions(config) {
   log(`计划 ${planned} 个，跳过 ${skipped} 个（已有），成功 ${added} 个。`);
 }
 
+// Insert a MOGRT onto videoTrackIndex0 at startSec with the given duration,
+// WITHOUT ripple-pushing existing clips on that track.
+//
+// PPro's SequenceEditor.insertMogrtFromPath ripples (pushes later clips on
+// the same track). Workaround: insert at a far-future timestamp where the
+// track is guaranteed empty, trim, then move into the target position.
+// The move is purely a position change — it doesn't ripple either side.
+//
+// Caller must have already verified the target range is free (no overlap),
+// otherwise the move will overwrite whatever is at the destination.
 async function insertBirdInfoMogrt(sequence, mogrtPath, startSec, durationSec, videoTrackIndex0) {
   const editor = await ppro.SequenceEditor.getEditor(sequence);
+  const project = await ppro.Project.getActiveProject();
+
+  // Compute a "safe" parking spot past every existing clip on that track.
+  const allClips = await collectVideoTrackClips(sequence, videoTrackIndex0);
+  let safeStart = startSec + durationSec + 60;
+  for (const c of allClips) {
+    if (c.endSec + 60 > safeStart) safeStart = c.endSec + 60;
+  }
+
   const inserted = await editor.insertMogrtFromPath(
     mogrtPath,
-    makeTickFromSeconds(startSec),
+    makeTickFromSeconds(safeStart),
     videoTrackIndex0,
     -1
   );
   if (!inserted || inserted.length === 0) throw new Error("插入 MOGRT 失败。");
   const trackItem = inserted[0];
-  const project = await ppro.Project.getActiveProject();
+
+  // Trim to the desired duration in-place (still parked at safeStart).
   await project.executeTransaction((compoundAction) => {
-    compoundAction.addAction(trackItem.createSetEndAction(makeTickFromSeconds(startSec + durationSec)));
+    compoundAction.addAction(trackItem.createSetEndAction(makeTickFromSeconds(safeStart + durationSec)));
   }, "Set MOGRT duration");
+
+  // Move the trimmed clip back into its actual target slot.
+  const offsetSec = startSec - safeStart;
+  if (Math.abs(offsetSec) > 1e-6) {
+    await project.executeTransaction((compoundAction) => {
+      compoundAction.addAction(trackItem.createMoveAction(makeTickFromSeconds(offsetSec)));
+    }, "Move MOGRT to target");
+  }
   return trackItem;
 }
 
@@ -1534,8 +1580,8 @@ async function addBirdTextLayers(config) {
   let skipped = 0;
   const tempFilesToCleanup = [];
 
-  for (let i = 0; i < groups.length; i++) {
-    const group = groups[i];
+  for (let gi = 0; gi < groups.length; gi++) {
+    const group = groups[gi];
     if (!group.photos.length) continue;
     const isTrailingOnly = group.videos.length === 0;
     const tag = isTrailingOnly ? "无视频组" : "组";
@@ -1544,53 +1590,65 @@ async function addBirdTextLayers(config) {
     // <name>_<rest> prefix — skip and warn (per spec).
     if (isTrailingOnly && !group.birdName) {
       const firstName = group.photos[0].basename || group.photos[0].displayName || "(unnamed)";
-      log(`  [跳过] ${tag} ${i + 1}: 首张照片 "${firstName}" 无法提取鸟名（缺少下划线前缀）。`);
+      log(`  [跳过] ${tag} ${gi + 1}: 首张照片 "${firstName}" 无法提取鸟名（缺少下划线前缀）。`);
       skipped += 1;
-      continue;
-    }
-
-    const startSec = group.photos[0].startSec;
-    const endSec = group.photos[group.photos.length - 1].endSec;
-
-    const hasOverlap = existingTextClips.some(c => c.endSec > startSec + 0.01 && c.startSec < endSec - 0.01);
-    if (hasOverlap) {
-      skipped += 1;
-      log(`  [跳过] ${tag} ${i + 1}: V${config.textTrackIndex1Based} 在 ${startSec.toFixed(3)}s–${endSec.toFixed(3)}s 已有内容。`);
       continue;
     }
 
     const birdName = group.birdName || "";
-    const { when, source } = await getShootDateForGroup(group);
-    const dateStr = when ? formatDate(when) : "";
-    const locName = getLocationForTime(when);
-    log(`  ${tag} ${i + 1}: Name="${birdName || "(未识别)"}"  Location="${locName || "(未匹配)"}"  Date="${dateStr || "(未识别)"}"  拍摄时间="${when ? formatDateTimeShort(when) : "?"}" [${source}]`);
 
-    const replacements = [
-      { placeholder: PLACEHOLDER_NAME, value: birdName || "" },
-      { placeholder: PLACEHOLDER_LOCATION, value: locName || "" },
-      { placeholder: PLACEHOLDER_DATE, value: dateStr || "" },
-    ];
+    // Per-photo MOGRT: bird name comes from the group, but date and location
+    // are looked up per-photo so that photos taken at different times/places
+    // can carry their own labels.
+    for (let pi = 0; pi < group.photos.length; pi++) {
+      const photo = group.photos[pi];
+      const startSec = photo.startSec;
+      const endSec = photo.endSec;
+      const duration = endSec - startSec;
 
-    let tempMogrtPath = null;
-    try {
-      const outName = `bird-mogrt-${Date.now()}-${i}.mogrt`;
-      const { results, outFile } = await modifyMogrtPlaceholders(mogrtPath, tempFolder, outName, replacements);
-      for (const r of results) {
-        if (r.ok) log(`    替换 ${r.placeholder.slice(0, 10)}… -> "${r.value}" @ ${r.where}`);
-        else log(`    ✗ ${r.placeholder.slice(0, 10)}… 未在 MOGRT 字节中找到`);
+      const hasOverlap = existingTextClips.some(c =>
+        c.endSec > startSec + 0.01 && c.startSec < endSec - 0.01);
+      if (hasOverlap) {
+        skipped += 1;
+        log(`  [跳过] ${tag} ${gi + 1} 照片#${pi + 1}: V${config.textTrackIndex1Based} 在 ${startSec.toFixed(3)}s–${endSec.toFixed(3)}s 已有内容。`);
+        continue;
       }
-      tempMogrtPath = outFile.nativePath;
-      tempFilesToCleanup.push(outFile);
-    } catch (e) {
-      log(`    [失败] 生成临时 MOGRT: ${e?.message || e}`);
-      continue;
-    }
 
-    try {
-      await insertBirdInfoMogrt(sequence, tempMogrtPath, startSec, endSec - startSec, textTrackIndex0);
-      created += 1;
-    } catch (e) {
-      log(`    [失败] 插入临时 MOGRT: ${e?.message || e}`);
+      const { when, source } = await getShootDateForPhoto(photo);
+      const dateStr = when ? formatDate(when) : "";
+      const locName = getLocationForTime(when);
+      log(`  ${tag} ${gi + 1} 照片#${pi + 1}: Name="${birdName || "(未识别)"}"  Location="${locName || "(未匹配)"}"  Date="${dateStr || "(未识别)"}"  拍摄时间="${when ? formatDateTimeShort(when) : "?"}" [${source}]`);
+
+      const replacements = [
+        { placeholder: PLACEHOLDER_NAME, value: birdName || "" },
+        { placeholder: PLACEHOLDER_LOCATION, value: locName || "" },
+        { placeholder: PLACEHOLDER_DATE, value: dateStr || "" },
+      ];
+
+      let tempMogrtPath = null;
+      try {
+        const outName = `bird-mogrt-${Date.now()}-${gi}-${pi}.mogrt`;
+        const { results, outFile } = await modifyMogrtPlaceholders(mogrtPath, tempFolder, outName, replacements);
+        for (const r of results) {
+          if (r.ok) log(`    替换 ${r.placeholder.slice(0, 10)}… -> "${r.value}" @ ${r.where}`);
+          else log(`    ✗ ${r.placeholder.slice(0, 10)}… 未在 MOGRT 字节中找到`);
+        }
+        tempMogrtPath = outFile.nativePath;
+        tempFilesToCleanup.push(outFile);
+      } catch (e) {
+        log(`    [失败] 生成临时 MOGRT: ${e?.message || e}`);
+        continue;
+      }
+
+      try {
+        await insertBirdInfoMogrt(sequence, tempMogrtPath, startSec, duration, textTrackIndex0);
+        // Track the new MOGRT in our local snapshot so subsequent photos in
+        // the same run see it as "already there" and skip.
+        existingTextClips.push({ startSec, endSec });
+        created += 1;
+      } catch (e) {
+        log(`    [失败] 插入临时 MOGRT: ${e?.message || e}`);
+      }
     }
   }
 
@@ -1630,6 +1688,7 @@ async function addShutterSounds(config) {
 
   const editor = await ppro.SequenceEditor.getEditor(sequence);
   const groups = await detectBirdBlocks(sequence);
+  logGroupSummary(groups);
   const audioTrackIndex0 = config.audioTrackIndex1Based - 1;
   const existingAudio = await collectAudioTrackClips(sequence, audioTrackIndex0);
   log(`A${config.audioTrackIndex1Based} 已有 ${existingAudio.length} 个 clip。`);
@@ -1753,14 +1812,6 @@ async function addBirdEntryFlashTransitions(config) {
   log(`计划 ${planned} 个，跳过 ${skipped} 个，成功 ${added} 个。`);
 }
 
-function updateTimePickerVisibility() {
-  const timeEl = document.getElementById("locTime");
-  if (!timeEl) return;
-  const show = locations.length > 0;
-  timeEl.style.display = show ? "" : "none";
-  if (!show) timeEl.value = "";
-}
-
 function renderLocationList() {
   const list = document.getElementById("locationList");
   if (!list) return;
@@ -1781,7 +1832,6 @@ function renderLocationList() {
       const idx = locations.indexOf(entry);
       if (idx >= 0) locations.splice(idx, 1);
       renderLocationList();
-      updateTimePickerVisibility();
     });
     row.appendChild(tSpan);
     row.appendChild(nSpan);
@@ -1796,28 +1846,30 @@ function wireUiOnce() {
   logEl = document.getElementById("log");
   log("面板已加载。点击按钮后，这里应该立刻出现日志。\n如果完全没有任何新日志，说明主脚本没有正确加载。\n");
 
-  updateTimePickerVisibility();
   renderLocationList();
 
-  document.getElementById("btnAddLocation").addEventListener("click", () => {
-    const nameInput = document.getElementById("locationText");
-    const timeInput = document.getElementById("locTime");
-    const name = (nameInput.value || "").trim();
-    if (!name) { log("请先填写地点名。"); return; }
-    let time = null;
-    let isTimeOnly = false;
-    if (locations.length > 0) {
-      const parsed = parseLocationTimeInput(timeInput.value);
-      if (!parsed.ok) { log(`时间格式错误: ${parsed.error}`); return; }
-      time = parsed.time;
-      isTimeOnly = parsed.isTimeOnly;
+  document.getElementById("btnAddLocations").addEventListener("click", () => {
+    const textarea = document.getElementById("locationsText");
+    const raw = textarea.value || "";
+    const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+    if (lines.length === 0) {
+      log("请先在输入框里填写地点（每行一个）。");
+      return;
     }
-    locations.push({ time, name, isTimeOnly });
+    let added = 0;
+    for (const line of lines) {
+      const parsed = parseLocationLine(line);
+      if (!parsed.ok) {
+        log(`地点 "${line}" 格式错误: ${parsed.error}`);
+        continue;
+      }
+      locations.push({ time: parsed.time, name: parsed.name, isTimeOnly: parsed.isTimeOnly });
+      added += 1;
+    }
     sortLocations();
-    nameInput.value = "";
-    timeInput.value = "";
+    textarea.value = "";
     renderLocationList();
-    updateTimePickerVisibility();
+    log(`已添加 ${added} / ${lines.length} 个地点。`);
   });
 
   document.getElementById("btnNormalizePhotos").addEventListener("click", async () => {
