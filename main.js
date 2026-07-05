@@ -179,6 +179,55 @@ async function getActiveSequenceOrThrow() {
   return { project, sequence };
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Run one edit transaction the way Premiere's UXP API actually requires.
+//
+// `TrackItem.create*Action` / `param.createSetValueAction` throw "The script
+// object is no longer valid." unless the transaction runs inside
+// `project.lockedAccess()` with a FULLY SYNCHRONOUS callback — otherwise
+// background rendering activity mutates the model mid-callback and invalidates
+// the handles. (Async reads like getStartTime are unaffected, which is why
+// collection works but the first edit fails.) Ref: Adobe CC Developer Forums.
+//
+// `buildActions` is called INSIDE the locked, synchronous transaction and must
+// return an array of freshly-created action objects (create them there; never
+// await inside). Even with the lock, heavy rendering can still cause transient
+// "no longer valid" failures, so we retry a few times with backoff.
+async function withLockedTransaction(project, name, buildActions) {
+  const attempts = 5;
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const doTx = () => project.executeTransaction((compoundAction) => {
+        const actions = buildActions() || [];
+        for (const a of actions) if (a) compoundAction.addAction(a);
+      }, name);
+      if (typeof project.lockedAccess === "function") {
+        await project.lockedAccess(doTx);
+      } else {
+        await doTx();
+      }
+      return;
+    } catch (e) {
+      lastErr = e;
+      const msg = (e && e.message) ? e.message : String(e);
+      if (attempt >= attempts || !/no longer valid/i.test(msg)) throw e;
+      await sleep(150 * attempt);
+    }
+  }
+  throw lastErr;
+}
+
+// Convenience: run a single-edit transaction, re-fetching a fresh Project first.
+async function executeEdit(name, buildActions) {
+  const project = await ppro.Project.getActiveProject();
+  if (!project) throw new Error("无法获取活动项目（executeEdit）。");
+  await withLockedTransaction(project, name, buildActions);
+}
+
 async function getVideoTrackItems(sequence, trackIndex0) {
   const track = await sequence.getVideoTrack(trackIndex0);
   return track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
@@ -988,10 +1037,10 @@ async function findMotionScaleParam(trackItem) {
 async function setPhotoUniformScale(project, trackItem, scalePct) {
   const param = await findMotionScaleParam(trackItem);
   if (!param) return false;
-  await project.executeTransaction((ca) => {
+  await withLockedTransaction(project, `Set photo scale ${scalePct.toFixed(2)}`, () => {
     const kf = param.createKeyframe(scalePct);
-    ca.addAction(param.createSetValueAction(kf, true));
-  }, `Set photo scale ${scalePct.toFixed(2)}`);
+    return [param.createSetValueAction(kf, true)];
+  });
   return true;
 }
 
@@ -1005,13 +1054,18 @@ async function scalePhotosToFill(project, sequence, photoEntries) {
   let done = 0;
   let dumped = false;
   for (const entry of photoEntries) {
-    const path = await getMediaPath(entry.item);
+    // Path/dimensions come from cached data (no live handle needed).
+    const path = entry.mediaPath || (entry.item ? await getMediaPath(entry.item) : null);
     if (!path) { log(`  跳过（无法获得路径）: ${entry.displayName}`); continue; }
     const dims = await readImageDimensions(path);
     if (!dims) { log(`  跳过（无法读取尺寸）: ${path}`); continue; }
     const scalePct = Math.max(frame.width / dims.width, frame.height / dims.height) * 100;
     try {
-      const ok = await setPhotoUniformScale(project, entry.item, scalePct);
+      // Re-fetch a fresh handle by current position: the previous photo's scale
+      // edit may have invalidated the handles collected up front.
+      const item = await findV1ItemByEdgeSec(sequence, entry.startSec, "start");
+      if (!item) { log(`  跳过（找不到素材 @ ${entry.startSec.toFixed(3)}s）: ${path.split(/[\\/]/).pop()}`); continue; }
+      const ok = await setPhotoUniformScale(project, item, scalePct);
       if (ok) {
         log(`  ${dims.width}×${dims.height} → scale ${scalePct.toFixed(2)}%  | ${path.split(/[\\/]/).pop()}`);
         done += 1;
@@ -1020,7 +1074,7 @@ async function scalePhotosToFill(project, sequence, photoEntries) {
         if (!dumped) {
           dumped = true;
           log("  第一张的 ComponentChain 结构:");
-          const lines = await dumpComponentChain(entry.item);
+          const lines = await dumpComponentChain(item);
           for (const l of lines) log(l);
         }
       }
@@ -1210,6 +1264,34 @@ async function collectV1OrderedItems(sequence) {
   return enriched;
 }
 
+// Re-fetch a single fresh TrackItem by matching one of its edges to a known
+// time. This is REQUIRED before every edit: applying any structural edit
+// invalidates every TrackItem handle currently in memory — including handles
+// referenced by other actions in the SAME executeTransaction — so held
+// references throw "The script object is no longer valid.". We must re-acquire
+// the exact item we're about to touch, immediately before touching it, and do
+// one edit per transaction.
+async function findTrackItemByEdgeSec(getItems, targetSec, edge, tolSec = 0.02) {
+  const items = await getItems();
+  let best = null;
+  let bestD = tolSec;
+  for (const item of items) {
+    const tick = edge === "end" ? await item.getEndTime() : await item.getStartTime();
+    const sec = await tickToSeconds(tick);
+    const d = Math.abs(sec - targetSec);
+    if (d <= bestD) { bestD = d; best = item; }
+  }
+  return best;
+}
+
+async function findV1ItemByEdgeSec(sequence, targetSec, edge) {
+  return findTrackItemByEdgeSec(() => getVideoTrackItems(sequence, 0), targetSec, edge);
+}
+
+async function findA1ItemByStartSec(sequence, targetSec) {
+  return findTrackItemByEdgeSec(() => getAudioTrackItems(sequence, 0), targetSec, "start");
+}
+
 // Group V1 items into bird groups. Each group is:
 //   * "regular" — has at least one video, with photos that share the same
 //     bird name (or have no bird name, treated as legacy convention)
@@ -1320,9 +1402,20 @@ async function normalizePhotoDurationsAndCloseGaps(config) {
     throw new Error("没有识别到任何图片。请确认照片素材是否在 V1，且文件名保留有图片扩展名。");
   }
 
-  let cursorSec = 0;
+  // Edits go through executeEdit → withLockedTransaction, which wraps the
+  // create*Action calls in project.lockedAccess() (required — otherwise they
+  // throw "The script object is no longer valid." due to background rendering).
+  //
+  // We compute a NUMERIC plan first (positions only), then do ONE edit per
+  // transaction, re-fetching a fresh handle by its current position right before
+  // each edit. Processing left-to-right, an item is untouched (still at its
+  // original start) when we reach it, so we locate it by original start, then —
+  // for a photo that also needs resizing — by its post-move start.
   const EPS = 1e-6;
-  for (const entry of ordered) {
+  const plan = []; // numeric only: { index, isStill, isVideo, origStart, newStart, newEnd, offsetSec, needMove, needResize, audioStarts }
+  let cursorSec = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const entry = ordered[i];
     const oldStart = entry.startSec;
     const oldDuration = entry.endSec - entry.startSec;
     const newDuration = entry.isStill ? config.photoDurationSec : oldDuration;
@@ -1331,44 +1424,81 @@ async function normalizePhotoDurationsAndCloseGaps(config) {
     const offsetSec = newStart - oldStart;
     const needMove = Math.abs(offsetSec) > EPS;
     const needResize = entry.isStill && Math.abs(newDuration - oldDuration) > EPS;
-
-    if (!needMove && !needResize) {
-      cursorSec = newEnd;
-      continue;
-    }
-
-    if (needMove) {
-      if (typeof entry.item.createMoveAction !== "function") {
-        throw new Error("当前 SDK 不支持 TrackItem.createMoveAction，无法把素材移到更早位置。请升级 Premiere / UXP。");
-      }
-      const linkedAudio = entry.isStill ? [] : a1Items.filter(a =>
-        Math.abs(a.startSec - oldStart) < 0.01
-      );
-      await project.executeTransaction((compoundAction) => {
-        const offsetTick = makeTickFromSeconds(offsetSec);
-        compoundAction.addAction(entry.item.createMoveAction(offsetTick));
-        for (const a of linkedAudio) {
-          compoundAction.addAction(a.item.createMoveAction(makeTickFromSeconds(offsetSec)));
-        }
-      }, `Move V1 item to ${newStart.toFixed(3)}s`);
-      for (const a of linkedAudio) {
-        a.startSec += offsetSec;
-        a.endSec += offsetSec;
-      }
-    }
-    if (needResize) {
-      await project.executeTransaction((compoundAction) => {
-        compoundAction.addAction(entry.item.createSetEndAction(makeTickFromSeconds(newEnd)));
-      }, `Resize V1 item @ ${newStart.toFixed(3)}s`);
-    }
-
     cursorSec = newEnd;
+    // Original start positions of this video's linked A1 audio (only videos have
+    // linked audio to drag along; matched by shared start, from ORIGINAL layout).
+    const audioStarts = (needMove && entry.isVideo)
+      ? a1Items.filter(a => Math.abs(a.startSec - oldStart) < 0.01).map(a => a.startSec)
+      : [];
+    plan.push({ index: i, isStill: entry.isStill, isVideo: entry.isVideo, origStart: oldStart, newStart, newEnd, offsetSec, needMove, needResize, audioStarts });
   }
 
-  log(`已处理 ${ordered.length} 个素材：图片统一为 ${config.photoDurationSec}s，V1 素材首尾相连。`);
+  const todo = plan.filter(p => p.needMove || p.needResize);
+  log(`需要调整 ${todo.length}/${plan.length} 个素材（其余已在正确位置）。`);
+
+  let doneEdits = 0;
+  for (const p of todo) {
+    // Per-item stage marker so a hard failure pinpoints the exact item/op.
+    let stage = "";
+    try {
+      // MOVE first (photo or video). Item is untouched → at its original start.
+      if (p.needMove) {
+        stage = "move";
+        const item = await findV1ItemByEdgeSec(sequence, p.origStart, "start");
+        if (!item) {
+          log(`  [跳过] [${p.index}] 原位 ${p.origStart.toFixed(3)}s 找不到对应素材。`);
+          continue;
+        }
+        if (typeof item.createMoveAction !== "function") {
+          throw new Error("当前 SDK 不支持 TrackItem.createMoveAction，无法把素材移到更早位置。请升级 Premiere / UXP。");
+        }
+        await executeEdit(
+          `Move [${p.index}] ${p.origStart.toFixed(3)}→${p.newStart.toFixed(3)}s`,
+          () => [item.createMoveAction(makeTickFromSeconds(p.offsetSec))]
+        );
+        doneEdits += 1;
+        // Drag each linked A1 audio clip by the same offset — one edit each. The
+        // audio is still at the video's original start (we only moved the video).
+        for (const aStart of p.audioStarts) {
+          stage = "move-audio";
+          const aud = await findA1ItemByStartSec(sequence, aStart);
+          if (!aud || typeof aud.createMoveAction !== "function") continue;
+          await executeEdit(
+            `Move linked audio ${aStart.toFixed(3)}→${(aStart + p.offsetSec).toFixed(3)}s`,
+            () => [aud.createMoveAction(makeTickFromSeconds(p.offsetSec))]
+          );
+        }
+      }
+      // RESIZE (photos only). After the move it sits at newStart; if it didn't
+      // move it's still at origStart (== newStart in that case).
+      if (p.needResize) {
+        stage = "resize";
+        const at = p.needMove ? p.newStart : p.origStart;
+        const item = await findV1ItemByEdgeSec(sequence, at, "start");
+        if (!item) {
+          log(`  [跳过] [${p.index}] 位置 ${at.toFixed(3)}s 找不到对应素材（无法设定时长）。`);
+          continue;
+        }
+        await executeEdit(
+          `Resize [${p.index}] end→${p.newEnd.toFixed(3)}s`,
+          () => [item.createSetEndAction(makeTickFromSeconds(p.newEnd))]
+        );
+        doneEdits += 1;
+      }
+    } catch (e) {
+      log(`  [失败] 素材 [${p.index}] 在「${stage}」阶段出错: ${e && e.message ? e.message : String(e)}`);
+      throw e;
+    }
+  }
+
+  log(`已处理 ${ordered.length} 个素材（执行 ${doneEdits} 次编辑）：图片统一为 ${config.photoDurationSec}s，V1 素材首尾相连。`);
 
   log("开始：调整照片 scale 使其填满画面...");
-  await scalePhotosToFill(project, sequence, stills);
+  // The transaction above invalidated the TrackItem references in `stills`
+  // (they were collected before the edit). Re-collect fresh references so the
+  // scale step doesn't hit "The script object is no longer valid.".
+  const freshStills = (await collectV1OrderedItems(sequence)).filter(e => e.isStill);
+  await scalePhotosToFill(project, sequence, freshStills);
 }
 
 function buildAddTransitionOptions(durationSec, applyToStart = false) {
@@ -1458,11 +1588,17 @@ async function addDipToWhiteTransitions(config) {
       continue;
     }
     try {
+      // Re-acquire a fresh reference: a previous group's transition may have
+      // invalidated the TrackItem collected during detection.
+      const freshItem = await findV1ItemByEdgeSec(sequence, lastVideo.endSec, "end");
+      if (!freshItem) {
+        log(`  [失败] 视频末端 ${lastVideo.endSec.toFixed(3)}s: 找不到对应素材（可能已被移动）。`);
+        continue;
+      }
       const transition = await makeTransition(dipName);
       const opts = buildAddTransitionOptions(config.transitionDurationSec);
-      await project.executeTransaction((compoundAction) => {
-        compoundAction.addAction(lastVideo.item.createAddVideoTransitionAction(transition, opts));
-      }, `Dip to White @ ${lastVideo.endSec.toFixed(3)}s`);
+      await withLockedTransaction(project, `Dip to White @ ${lastVideo.endSec.toFixed(3)}s`,
+        () => [freshItem.createAddVideoTransitionAction(transition, opts)]);
       added += 1;
       log(`  [ok] 视频末端 ${lastVideo.endSec.toFixed(3)}s 加入转场。`);
     } catch (e) {
@@ -1503,16 +1639,20 @@ async function insertBirdInfoMogrt(sequence, mogrtPath, startSec, durationSec, v
   const trackItem = inserted[0];
 
   // Trim to the desired duration in-place (still parked at safeStart).
-  await project.executeTransaction((compoundAction) => {
-    compoundAction.addAction(trackItem.createSetEndAction(makeTickFromSeconds(safeStart + durationSec)));
-  }, "Set MOGRT duration");
+  await withLockedTransaction(project, "Set MOGRT duration",
+    () => [trackItem.createSetEndAction(makeTickFromSeconds(safeStart + durationSec))]);
 
-  // Move the trimmed clip back into its actual target slot.
+  // Move the trimmed clip into its target slot — one edit per transaction, with
+  // a fresh handle re-fetched after the set-end edit above.
   const offsetSec = startSec - safeStart;
   if (Math.abs(offsetSec) > 1e-6) {
-    await project.executeTransaction((compoundAction) => {
-      compoundAction.addAction(trackItem.createMoveAction(makeTickFromSeconds(offsetSec)));
-    }, "Move MOGRT to target");
+    const fresh = await findTrackItemByEdgeSec(
+      () => getVideoTrackItems(sequence, videoTrackIndex0), safeStart, "start"
+    );
+    const moveItem = fresh || trackItem;
+    await withLockedTransaction(project, "Move MOGRT to target",
+      () => [moveItem.createMoveAction(makeTickFromSeconds(offsetSec))]);
+    return moveItem;
   }
   return trackItem;
 }
@@ -1713,7 +1853,12 @@ async function addShutterSounds(config) {
   let count = 0;
   let skipped = 0;
   let shiftedAdded = 0;
-  await project.executeTransaction((compoundAction) => {
+  await withLockedTransaction(project, "Overwrite shutter sounds", () => {
+    // Reset counters — buildActions may run more than once under retry.
+    count = 0;
+    skipped = 0;
+    shiftedAdded = 0;
+    const actions = [];
     for (const t of tasks) {
       // Idempotency: skip if there's already audio at the target OR (for
       // shifted slots) at the photo's original startSec — the latter catches
@@ -1726,17 +1871,17 @@ async function addShutterSounds(config) {
         skipped += 1;
         continue;
       }
-      const action = editor.createOverwriteItemAction(
+      actions.push(editor.createOverwriteItemAction(
         shutterItem,
         makeTickFromSeconds(t.targetSec),
         -1,
         audioTrackIndex0
-      );
-      compoundAction.addAction(action);
+      ));
       count += 1;
       if (t.shifted) shiftedAdded += 1;
     }
-  }, "Overwrite shutter sounds");
+    return actions;
+  });
   log(`已写入 ${count} 个快门音，其中 ${shiftedAdded} 个是常规组首张照片提前 ${offset.toFixed(2)}s 写入（对齐视频末端闪白）。跳过 ${skipped} 个（对应位置已有音频）。`);
 }
 
@@ -1798,11 +1943,17 @@ async function addBirdEntryFlashTransitions(config) {
       continue;
     }
     try {
+      // Re-acquire a fresh reference: a previous group's transition may have
+      // invalidated the TrackItem collected during detection.
+      const freshItem = await findV1ItemByEdgeSec(sequence, firstPhoto.startSec, "start");
+      if (!freshItem) {
+        log(`  [失败] "${group.birdName}" 起点 ${firstPhoto.startSec.toFixed(3)}s: 找不到对应素材（可能已被移动）。`);
+        continue;
+      }
       const transition = await makeTransition(dipName);
       const opts = buildEntryFlashOptions(config.transitionDurationSec);
-      await project.executeTransaction((compoundAction) => {
-        compoundAction.addAction(firstPhoto.item.createAddVideoTransitionAction(transition, opts));
-      }, `Dip from White @ ${firstPhoto.startSec.toFixed(3)}s`);
+      await withLockedTransaction(project, `Dip from White @ ${firstPhoto.startSec.toFixed(3)}s`,
+        () => [freshItem.createAddVideoTransitionAction(transition, opts)]);
       added += 1;
       log(`  [ok] "${group.birdName}" 起点 ${firstPhoto.startSec.toFixed(3)}s 加入闪白。`);
     } catch (e) {
